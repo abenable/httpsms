@@ -7,9 +7,9 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // BillingHandler handles billing http requests.
@@ -38,8 +38,8 @@ func NewBillingHandler(
 
 // RegisterRoutes registers the routes for the MessageHandler
 func (h *BillingHandler) RegisterRoutes(router fiber.Router, middlewares ...fiber.Handler) {
-	router.Get("/v1/billing/usage-history", h.computeRoute(middlewares, h.UsageHistory)...)
-	router.Get("/v1/billing/usage", h.computeRoute(middlewares, h.Usage)...)
+	h.register(router, fiber.MethodGet, "/v1/billing/usage-history", middlewares, h.UsageHistory)
+	h.register(router, fiber.MethodGet, "/v1/billing/usage", middlewares, h.Usage)
 }
 
 // UsageHistory returns the usage history of a user
@@ -57,29 +57,26 @@ func (h *BillingHandler) RegisterRoutes(router fiber.Router, middlewares ...fibe
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /billing/usage-history [get]
-func (h *BillingHandler) UsageHistory(c *fiber.Ctx) error {
+func (h *BillingHandler) UsageHistory(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
 	ctxLogger := h.tracer.CtxLogger(h.logger, span)
 
 	var request requests.BillingUsageHistory
-	if err := c.QueryParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.Body(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Query(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.Body(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateHistory(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while fetching heartbeats [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while fetching heartbeats [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching usage history")
 	}
 
 	heartbeats, err := h.service.GetUsageHistory(ctx, h.userIDFomContext(c), request.ToIndexParams())
 	if err != nil {
-		msg := fmt.Sprintf("cannot get billing usage history with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get billing usage history with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -99,7 +96,7 @@ func (h *BillingHandler) UsageHistory(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /billing/usage [get]
-func (h *BillingHandler) Usage(c *fiber.Ctx) error {
+func (h *BillingHandler) Usage(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
@@ -107,8 +104,7 @@ func (h *BillingHandler) Usage(c *fiber.Ctx) error {
 
 	billingUsage, err := h.service.GetCurrentUsage(ctx, h.userIDFomContext(c))
 	if err != nil {
-		msg := fmt.Sprintf("cannot get current usage record for user [%s]", h.userFromContext(c))
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get current usage record for user [%s]", h.userFromContext(c)))
 		return h.responseInternalServerError(c)
 	}
 

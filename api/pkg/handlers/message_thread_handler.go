@@ -10,9 +10,9 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // MessageThreadHandler handles message-thead http requests.
@@ -41,9 +41,10 @@ func NewMessageThreadHandler(
 
 // RegisterRoutes registers the routes for the MessageHandler
 func (h *MessageThreadHandler) RegisterRoutes(router fiber.Router, middlewares ...fiber.Handler) {
-	router.Get("/v1/message-threads", h.computeRoute(middlewares, h.Index)...)
-	router.Put("/v1/message-threads/:messageThreadID", h.computeRoute(middlewares, h.Update)...)
-	router.Delete("/v1/message-threads/:messageThreadID", h.computeRoute(middlewares, h.Delete)...)
+	h.register(router, fiber.MethodGet, "/v1/message-threads", middlewares, h.Index)
+	h.register(router, fiber.MethodGet, "/v1/message-threads/:messageThreadID", middlewares, h.Get)
+	h.register(router, fiber.MethodPut, "/v1/message-threads/:messageThreadID", middlewares, h.Update)
+	h.register(router, fiber.MethodDelete, "/v1/message-threads/:messageThreadID", middlewares, h.Delete)
 }
 
 // Index returns message threads for a phone number
@@ -57,13 +58,15 @@ func (h *MessageThreadHandler) RegisterRoutes(router fiber.Router, middlewares .
 // @Param        skip	query  int  	false	"number of messages to skip"				minimum(0)
 // @Param        query	query  string  	false 	"filter message threads containing query"
 // @Param        limit	query  int  	false	"number of messages to return"				minimum(1)	maximum(20)
+// @Param        contacts	query  bool  	false	"include matching contact details"
+// @Param        unread_only	query  bool  	false	"only include threads with unread messages"	default(false)
 // @Success      200 	{object}	responses.MessageThreadsResponse
 // @Failure      400	{object}	responses.BadRequest
 // @Failure 	 401    {object}	responses.Unauthorized
 // @Failure      422	{object}	responses.UnprocessableEntity
 // @Failure      500	{object}	responses.InternalServerError
 // @Router       /message-threads [get]
-func (h *MessageThreadHandler) Index(c *fiber.Ctx) error {
+func (h *MessageThreadHandler) Index(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
@@ -72,26 +75,56 @@ func (h *MessageThreadHandler) Index(c *fiber.Ctx) error {
 	ctxLogger.Info(c.OriginalURL())
 
 	var request requests.MessageThreadIndex
-	if err := c.QueryParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Query(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateMessageThreadIndex(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while fetching message threads [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while fetching message threads [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching message threads")
 	}
 
 	threads, err := h.service.GetThreads(ctx, request.ToGetParams(h.userIDFomContext(c)))
 	if err != nil {
-		msg := fmt.Sprintf("cannot get message threads with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get message threads with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
 	return h.responseOK(c, fmt.Sprintf("fetched %d message %s", len(*threads), h.pluralize("thread", len(*threads))), threads)
+}
+
+// Get returns a single entities.MessageThread independently of list filters and pagination.
+// @Summary      Get a message thread
+// @Description  Returns a conversation belonging to the authenticated user, including matching contact details when available.
+// @Security     ApiKeyAuth
+// @Tags         MessageThreads
+// @Produce      json
+// @Param        messageThreadID path string true "ID of the message thread"
+// @Success      200 {object} responses.MessageThreadResponse
+// @Failure      401 {object} responses.Unauthorized
+// @Failure      404 {object} responses.NotFound
+// @Failure      422 {object} responses.UnprocessableEntity
+// @Failure      500 {object} responses.InternalServerError
+// @Router       /message-threads/{messageThreadID} [get]
+func (h *MessageThreadHandler) Get(c fiber.Ctx) error {
+	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
+	defer span.End()
+
+	id := c.Params("messageThreadID")
+	if errors := h.validator.ValidateUUID(id, "messageThreadID"); len(errors) != 0 {
+		ctxLogger.Warn(stacktrace.NewErrorf("invalid message thread ID [%s]", id))
+		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching a message thread")
+	}
+	thread, err := h.service.GetThread(ctx, h.userIDFomContext(c), uuid.MustParse(id), true)
+	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
+		return h.responseNotFound(c, fmt.Sprintf("cannot find message thread with ID [%s]", id))
+	}
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot fetch message thread [%s]", id))
+		return h.responseInternalServerError(c)
+	}
+	return h.responseOK(c, "message thread fetched successfully", thread)
 }
 
 // Update an entities.MessageThread
@@ -103,34 +136,35 @@ func (h *MessageThreadHandler) Index(c *fiber.Ctx) error {
 // @Produce      json
 // @Param 		 messageThreadID	path		string 							true 	"ID of the message thread" 						default(32343a19-da5e-4b1b-a767-3298a73703ca)
 // @Param        payload   			body 		requests.MessageThreadUpdate 	true 	"Payload of message thread details to update"
-// @Success      200 				{object}	responses.PhoneResponse
+// @Success      200 				{object}	responses.MessageThreadResponse
 // @Failure      400				{object}	responses.BadRequest
 // @Failure 	 401    			{object}	responses.Unauthorized
+// @Failure      404				{object}	responses.NotFound
 // @Failure      422				{object}	responses.UnprocessableEntity
 // @Failure      500				{object}	responses.InternalServerError
 // @Router       /message-threads/{messageThreadID} [put]
-func (h *MessageThreadHandler) Update(c *fiber.Ctx) error {
+func (h *MessageThreadHandler) Update(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	var request requests.MessageThreadUpdate
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	request.MessageThreadID = c.Params("messageThreadID")
 	if errors := h.validator.ValidateUpdate(ctx, request); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while updating message thread [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while updating message thread [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while updating message thread")
 	}
 
 	thread, err := h.service.UpdateStatus(ctx, request.ToUpdateParams(h.userIDFomContext(c)))
+	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
+		return h.responseNotFound(c, fmt.Sprintf("cannot find message thread with ID [%s]", request.MessageThreadID))
+	}
 	if err != nil {
-		msg := fmt.Sprintf("cannot update message thread with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot update message thread with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -152,31 +186,28 @@ func (h *MessageThreadHandler) Update(c *fiber.Ctx) error {
 // @Failure      422  				{object} 	responses.UnprocessableEntity
 // @Failure      500  				{object}  	responses.InternalServerError
 // @Router       /message-threads/{messageThreadID} [delete]
-func (h *MessageThreadHandler) Delete(c *fiber.Ctx) error {
+func (h *MessageThreadHandler) Delete(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	messageThreadID := c.Params("messageThreadID")
 	if errors := h.validator.ValidateUUID(messageThreadID, "messageThreadID"); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while deleting a thread thread with ID [%s]", spew.Sdump(errors), messageThreadID)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while deleting a thread thread with ID [%s]", spew.Sdump(errors), messageThreadID))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while deleting a thread thread")
 	}
 
-	thread, err := h.service.GetThread(ctx, h.userIDFomContext(c), uuid.MustParse(messageThreadID))
+	thread, err := h.service.GetThread(ctx, h.userIDFomContext(c), uuid.MustParse(messageThreadID), false)
 	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
 		return h.responseNotFound(c, fmt.Sprintf("cannot find thread thread with ID [%s]", messageThreadID))
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot find thread thread with id [%s]", messageThreadID)
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot find thread thread with id [%s]", messageThreadID)))
 		return h.responseInternalServerError(c)
 	}
 
 	if err = h.service.DeleteThread(ctx, c.OriginalURL(), thread); err != nil {
-		msg := fmt.Sprintf("cannot delete thread thread with ID [%s] for user with ID [%s]", messageThreadID, thread.UserID)
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete thread thread with ID [%s] for user with ID [%s]", messageThreadID, thread.UserID)))
 		return h.responseInternalServerError(c)
 	}
 

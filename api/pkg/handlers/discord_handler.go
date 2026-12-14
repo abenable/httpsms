@@ -16,9 +16,9 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // DiscordHandler handles discord events
@@ -57,13 +57,13 @@ func NewDiscordHandler(
 // RegisterRoutes registers the routes for the MessageHandler
 func (h *DiscordHandler) RegisterRoutes(app *fiber.App, authMiddleware fiber.Handler, middlewares ...fiber.Handler) {
 	router := app.Group("discord")
-	router.Post("/event", h.computeRoute(middlewares, h.Event)...)
+	h.register(router, fiber.MethodPost, "/event", middlewares, h.Event)
 
 	authRouter := app.Group("v1/discord-integrations")
-	authRouter.Post("/", h.computeRoute(append(middlewares, authMiddleware), h.Store)...)
-	authRouter.Get("/", h.computeRoute(append(middlewares, authMiddleware), h.Index)...)
-	authRouter.Delete("/:discordID", h.computeRoute(append(middlewares, authMiddleware), h.Delete)...)
-	authRouter.Put("/:discordID", h.computeRoute(append(middlewares, authMiddleware), h.Update)...)
+	h.register(authRouter, fiber.MethodPost, "/", append(middlewares, authMiddleware), h.Store)
+	h.register(authRouter, fiber.MethodGet, "/", append(middlewares, authMiddleware), h.Index)
+	h.register(authRouter, fiber.MethodDelete, "/:discordID", append(middlewares, authMiddleware), h.Delete)
+	h.register(authRouter, fiber.MethodPut, "/:discordID", append(middlewares, authMiddleware), h.Update)
 }
 
 // Index returns the discord integrations of a user
@@ -82,27 +82,24 @@ func (h *DiscordHandler) RegisterRoutes(app *fiber.App, authMiddleware fiber.Han
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /discord-integrations 	[get]
-func (h *DiscordHandler) Index(c *fiber.Ctx) error {
+func (h *DiscordHandler) Index(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	var request requests.DiscordIndex
-	if err := c.QueryParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall URL [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Query(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall URL [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateIndex(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while fetching discord integrations [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while fetching discord integrations [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching discord integrations")
 	}
 
 	discordIntegrations, err := h.service.Index(ctx, h.userIDFomContext(c), request.ToIndexParams())
 	if err != nil {
-		msg := fmt.Sprintf("cannot get discord integrations with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get discord integrations with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -123,21 +120,19 @@ func (h *DiscordHandler) Index(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /discord-integrations/{discordID} [delete]
-func (h *DiscordHandler) Delete(c *fiber.Ctx) error {
+func (h *DiscordHandler) Delete(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	discordID := c.Params("discordID")
 	if errors := h.validator.ValidateUUID(discordID, "discordID"); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while deleting discord integration with ID [%s]", spew.Sdump(errors), discordID)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while deleting discord integration with ID [%s]", spew.Sdump(errors), discordID))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while deleting discord integration")
 	}
 
 	err := h.service.Delete(ctx, h.userIDFomContext(c), uuid.MustParse(discordID))
 	if err != nil {
-		msg := fmt.Sprintf("cannot delete discord integration with ID [%+#v]", discordID)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot delete discord integration with ID [%+#v]", discordID))
 		return h.responseInternalServerError(c)
 	}
 
@@ -159,28 +154,25 @@ func (h *DiscordHandler) Delete(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /discord-integrations/{discordID} 	[put]
-func (h *DiscordHandler) Update(c *fiber.Ctx) error {
+func (h *DiscordHandler) Update(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	var request requests.DiscordUpdate
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into [%T]", c.Body(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into [%T]", c.Body(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	request.DiscordID = c.Params("discordID")
 	if errors := h.validator.ValidateUpdate(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while updating user [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while updating user [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while updating discord integration")
 	}
 
 	user, err := h.service.Update(ctx, request.ToUpdateParams(h.userFromContext(c)))
 	if err != nil {
-		msg := fmt.Sprintf("cannot update discord integration with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot update discord integration with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -201,40 +193,37 @@ func (h *DiscordHandler) Update(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /discord-integrations [post]
-func (h *DiscordHandler) Store(c *fiber.Ctx) error {
+func (h *DiscordHandler) Store(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
 	ctxLogger := h.tracer.CtxLogger(h.logger, span)
 
 	var request requests.DiscordStore
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall body [%s] into [%T]", c.Body(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall body [%s] into [%T]", c.Body(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateStore(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while storing discord integration [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while storing discord integration [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while storing discord integration")
 	}
 
 	discordIntegrations, err := h.service.Index(ctx, h.userIDFomContext(c), repositories.IndexParams{Skip: 0, Limit: 1})
 	if err != nil {
-		ctxLogger.Error(stacktrace.Propagate(err, fmt.Sprintf("cannot index discord integrations for user [%s]", h.userIDFomContext(c))))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot index discord integrations for user [%s]", h.userIDFomContext(c)))
 		return h.responseInternalServerError(c)
 	}
 
 	if len(discordIntegrations) > 0 {
-		ctxLogger.Warn(stacktrace.NewError(fmt.Sprintf("user with ID [%s] wants to create more than 1 discord integration", h.userIDFomContext(c))))
+		ctxLogger.Warn(stacktrace.NewErrorf("user with ID [%s] wants to create more than 1 discord integration", h.userIDFomContext(c)))
 		return h.responsePaymentRequired(c, "You can't create more than 1 discord integration contact us to upgrade your account.")
 	}
 
 	discordIntegration, err := h.service.Store(ctx, request.ToStoreParams(h.userFromContext(c)))
 	if err != nil {
-		msg := fmt.Sprintf("cannot store discord integration with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot store discord integration with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -253,7 +242,7 @@ func (h *DiscordHandler) Store(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /discord/event [post]
-func (h *DiscordHandler) Event(c *fiber.Ctx) error {
+func (h *DiscordHandler) Event(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
@@ -263,8 +252,7 @@ func (h *DiscordHandler) Event(c *fiber.Ctx) error {
 
 	var payload map[string]any
 	if err := json.Unmarshal(c.Body(), &payload); err != nil {
-		msg := fmt.Sprintf("cannot unmarshall [%s] to [%T]", string(c.Body()), payload)
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot unmarshall [%s] to [%T]", string(c.Body()), payload)))
 		return h.responseBadRequest(c, err)
 	}
 
@@ -278,7 +266,7 @@ func (h *DiscordHandler) Event(c *fiber.Ctx) error {
 		return h.sendSMS(ctx, c, payload)
 	}
 
-	return h.responseBadRequest(c, stacktrace.NewError(fmt.Sprintf("unknown type [%d]", payload["type"])))
+	return h.responseBadRequest(c, stacktrace.NewErrorf("unknown type [%d]", payload["type"]))
 }
 
 func (h *DiscordHandler) createRequest(payload map[string]any) requests.MessageSend {
@@ -297,14 +285,13 @@ func (h *DiscordHandler) createRequest(payload map[string]any) requests.MessageS
 	}
 }
 
-func (h *DiscordHandler) sendSMS(ctx context.Context, c *fiber.Ctx, payload map[string]any) error {
+func (h *DiscordHandler) sendSMS(ctx context.Context, c fiber.Ctx, payload map[string]any) error {
 	_, span, ctxLogger := h.tracer.StartWithLogger(ctx, h.logger)
 	defer span.End()
 
 	discord, err := h.service.GetByServerID(ctx, payload["guild_id"].(string))
 	if err != nil {
-		msg := fmt.Sprintf("cannot get discord integration by server ID [%s]", payload["guild_id"].(string))
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot get discord integration by server ID [%s]", payload["guild_id"].(string))))
 		return c.JSON(
 			fiber.Map{
 				"type": 4,
@@ -342,8 +329,7 @@ func (h *DiscordHandler) sendSMS(ctx context.Context, c *fiber.Ctx, payload map[
 	}
 
 	if errors := h.messageValidator.ValidateMessageSend(ctx, discord.UserID, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while sending payload [%s]", spew.Sdump(errors), c.Body())
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while sending payload [%s]", spew.Sdump(errors), c.Body()))
 
 		var embeds []fiber.Map
 		for _, value := range errors {
@@ -365,7 +351,7 @@ func (h *DiscordHandler) sendSMS(ctx context.Context, c *fiber.Ctx, payload map[
 	}
 
 	if msg := h.billingService.IsEntitled(ctx, discord.UserID); msg != nil {
-		ctxLogger.Warn(stacktrace.NewError(fmt.Sprintf("user with ID [%s] can't send a message", discord.UserID)))
+		ctxLogger.Warn(stacktrace.NewErrorf("user with ID [%s] can't send a message", discord.UserID))
 		return c.JSON(
 			fiber.Map{
 				"type": 4,
@@ -384,8 +370,7 @@ func (h *DiscordHandler) sendSMS(ctx context.Context, c *fiber.Ctx, payload map[
 
 	message, err := h.messageService.SendMessage(ctx, request.ToMessageSendParams(discord.UserID, c.OriginalURL()))
 	if err != nil {
-		msg := fmt.Sprintf("cannot send message with paylod [%s] from discord server [%s]", c.Body(), discord.ServerID)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot send message with paylod [%s] from discord server [%s]", c.Body(), discord.ServerID))
 		return c.JSON(
 			fiber.Map{
 				"type": 4,
@@ -420,7 +405,7 @@ func (h *DiscordHandler) sendSMS(ctx context.Context, c *fiber.Ctx, payload map[
 // verifyInteraction implements message verification of the discord interactions api
 // signing algorithm, as documented here:
 // https://discord.com/developers/docs/interactions/receiving-and-responding#security-and-authorization
-func (h *DiscordHandler) verifyInteraction(ctxLogger telemetry.Logger, c *fiber.Ctx) bool {
+func (h *DiscordHandler) verifyInteraction(ctxLogger telemetry.Logger, c fiber.Ctx) bool {
 	var msg bytes.Buffer
 
 	signature := c.Get("X-Signature-Ed25519")
@@ -451,7 +436,7 @@ func (h *DiscordHandler) verifyInteraction(ctxLogger telemetry.Logger, c *fiber.
 
 	key, err := hex.DecodeString(os.Getenv("DISCORD_PUBLIC_KEY"))
 	if err != nil {
-		ctxLogger.Error(stacktrace.Propagate(err, "cannot decode DISCORD_PUBLIC_KEY env variable [%s]", os.Getenv("DISCORD_PUBLIC_KEY")))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot decode DISCORD_PUBLIC_KEY env variable [%s]", os.Getenv("DISCORD_PUBLIC_KEY")))
 		return false
 	}
 

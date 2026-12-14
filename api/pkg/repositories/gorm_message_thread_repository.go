@@ -11,7 +11,7 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
 	"gorm.io/gorm"
 )
 
@@ -35,13 +35,47 @@ func NewGormMessageThreadRepository(
 	}
 }
 
+func messageThreadActivityUpdates(params MessageThreadActivityUpdate) map[string]any {
+	updates := map[string]any{
+		"order_timestamp":      params.Timestamp,
+		"last_message_id":      params.MessageID,
+		"last_message_content": params.Content,
+		"status":               params.Status,
+	}
+	if params.Unarchive {
+		updates["is_archived"] = false
+	}
+	if params.MarkAsUnread {
+		updates["unread_count"] = gorm.Expr("unread_count + ?", 1)
+	}
+	return updates
+}
+
+func messageThreadDeletedUpdates(params MessageThreadDeletedUpdate) map[string]any {
+	return map[string]any{
+		"last_message_id":      params.LastMessageID,
+		"last_message_content": params.LastMessageContent,
+		"status":               params.LastMessageStatus,
+	}
+}
+
+func messageThreadStatusUpdates(params MessageThreadStatusUpdate) map[string]any {
+	updates := make(map[string]any)
+	if params.IsArchived != nil {
+		updates["is_archived"] = *params.IsArchived
+	}
+	if params.UnreadCount != nil {
+		updates["unread_count"] = *params.UnreadCount
+	}
+	return updates
+}
+
 func (repository *gormMessageThreadRepository) DeleteAllForUser(ctx context.Context, userID entities.UserID) error {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
 	if err := repository.db.WithContext(ctx).Where("user_id = ?", userID).Delete(&entities.MessageThread{}).Error; err != nil {
-		msg := fmt.Sprintf("cannot delete all [%T] for user with ID [%s]", &entities.MessageThread{}, userID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete all [%T] for user with ID [%s]", &entities.MessageThread{}, userID))
 	}
 
 	return nil
@@ -54,29 +88,24 @@ func (repository *gormMessageThreadRepository) Delete(ctx context.Context, userI
 
 	err := repository.db.WithContext(ctx).Where("user_id = ?", userID).Where("id = ?", messageThreadID).Delete(&entities.MessageThread{}).Error
 	if err != nil {
-		msg := fmt.Sprintf("cannot delete message thread with ID [%s] for user with ID [%s]", messageThreadID, userID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete message thread with ID [%s] for user with ID [%s]", messageThreadID, userID))
 	}
 
 	return nil
 }
 
 // UpdateAfterDeletedMessage updates a thread after the original message has been deleted
-func (repository *gormMessageThreadRepository) UpdateAfterDeletedMessage(ctx context.Context, userID entities.UserID, messageID uuid.UUID) error {
+func (repository *gormMessageThreadRepository) UpdateAfterDeletedMessage(ctx context.Context, params MessageThreadDeletedUpdate) error {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	err := repository.db.WithContext(ctx).Model(&entities.MessageThread{}).
-		Where("user_id = ?", userID).
-		Where("last_message_id = ?", messageID).
-		Updates(map[string]any{
-			"last_message_id":      nil,
-			"last_message_content": nil,
-			"status":               entities.MessageStatusDeleted,
-		}).Error
-	if err != nil {
-		msg := fmt.Sprintf("cannot update thread after message is deleted with userID [%s] and messageID [%s]", userID, messageID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	result := repository.db.WithContext(ctx).
+		Model(&entities.MessageThread{}).
+		Where("user_id = ?", params.UserID).
+		Where("id = ?", params.MessageThreadID).
+		Updates(messageThreadDeletedUpdates(params))
+	if result.Error != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(result.Error, "cannot update deleted-message metadata for thread [%s]", params.MessageThreadID))
 	}
 
 	return nil
@@ -87,25 +116,72 @@ func (repository *gormMessageThreadRepository) Store(ctx context.Context, thread
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	if err := repository.db.WithContext(ctx).Clauses(clause.OnConflict{DoNothing: true}).Create(thread).Error; err != nil {
-		msg := fmt.Sprintf("cannot save message thread with ID [%s]", thread.ID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	db := repository.db.WithContext(ctx).Session(&gorm.Session{SkipDefaultTransaction: true})
+	onConflict := clause.OnConflict{
+		Columns: []clause.Column{
+			{Name: "user_id"},
+			{Name: "owner"},
+			{Name: "contact"},
+		},
+		DoNothing: thread.UnreadCount == 0,
+	}
+	if thread.UnreadCount > 0 {
+		onConflict.DoUpdates = clause.Assignments(map[string]any{
+			"unread_count": gorm.Expr("message_threads.unread_count + ?", 1),
+		})
+	}
+
+	if result := db.Clauses(onConflict).Create(thread); result.Error != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(result.Error, "cannot insert message thread with ID [%s]", thread.ID))
+	}
+	return nil
+}
+
+// UpdateActivity persists the last-message activity fields for a thread
+func (repository *gormMessageThreadRepository) UpdateActivity(ctx context.Context, params MessageThreadActivityUpdate) error {
+	ctx, span := repository.tracer.Start(ctx)
+	defer span.End()
+
+	result := repository.db.WithContext(ctx).
+		Model(&entities.MessageThread{}).
+		Where("user_id = ?", params.UserID).
+		Where("id = ?", params.MessageThreadID).
+		Updates(messageThreadActivityUpdates(params))
+	if result.Error != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(result.Error, "cannot update message activity for thread [%s]", params.MessageThreadID))
+	}
+	if result.RowsAffected == 0 {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(gorm.ErrRecordNotFound, ErrCodeNotFound, "thread with id [%s] not found", params.MessageThreadID))
 	}
 
 	return nil
 }
 
-// Update a new entities.MessageThread
-func (repository *gormMessageThreadRepository) Update(ctx context.Context, thread *entities.MessageThread) error {
+// UpdateStatus persists archive/read status fields for a thread
+func (repository *gormMessageThreadRepository) UpdateStatus(
+	ctx context.Context,
+	userID entities.UserID,
+	messageThreadID uuid.UUID,
+	params MessageThreadStatusUpdate,
+) (*entities.MessageThread, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	if err := repository.db.WithContext(ctx).Save(thread).Error; err != nil {
-		msg := fmt.Sprintf("cannot update message thread thread with ID [%s]", thread.ID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	thread := new(entities.MessageThread)
+	result := repository.db.WithContext(ctx).
+		Model(thread).
+		Clauses(clause.Returning{}).
+		Where("user_id = ?", userID).
+		Where("id = ?", messageThreadID).
+		Updates(messageThreadStatusUpdates(params))
+	if result.Error != nil {
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(result.Error, "cannot update status for thread [%s] and user [%s]", messageThreadID, userID))
+	}
+	if result.RowsAffected == 0 {
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(gorm.ErrRecordNotFound, ErrCodeNotFound, "thread with id [%s] not found for user with ID [%s]", messageThreadID, userID))
 	}
 
-	return nil
+	return thread, nil
 }
 
 // LoadByOwnerContact a thread between 2 users
@@ -123,13 +199,11 @@ func (repository *gormMessageThreadRepository) LoadByOwnerContact(ctx context.Co
 		First(thread).
 		Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		msg := fmt.Sprintf("thread with owner [%s] and contact [%s] does not exist", owner, contact)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCode(err, ErrCodeNotFound, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "thread with owner [%s] and contact [%s] does not exist", owner, contact))
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot load thread with owner [%s] and contact [%s]", owner, contact)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load thread with owner [%s] and contact [%s]", owner, contact))
 	}
 
 	return thread, nil
@@ -149,20 +223,18 @@ func (repository *gormMessageThreadRepository) Load(ctx context.Context, userID 
 		First(thread).
 		Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		msg := fmt.Sprintf("thread with id [%s] not found", ID)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCode(err, ErrCodeNotFound, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "thread with id [%s] not found", ID))
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("thread with id [%s]", ID)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "thread with id [%s]", ID))
 	}
 
 	return thread, nil
 }
 
 // Index message threads for an owner
-func (repository *gormMessageThreadRepository) Index(ctx context.Context, userID entities.UserID, owner string, isArchived bool, params IndexParams) (*[]entities.MessageThread, error) {
+func (repository *gormMessageThreadRepository) Index(ctx context.Context, userID entities.UserID, owner string, isArchived bool, unreadOnly bool, params IndexParams) (*[]entities.MessageThread, error) {
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
@@ -177,6 +249,10 @@ func (repository *gormMessageThreadRepository) Index(ctx context.Context, userID
 		query.Where(repository.db.Where("is_archived = ?", isArchived).Or("is_archived IS NULL"))
 	}
 
+	if unreadOnly {
+		query.Where("unread_count > ?", 0)
+	}
+
 	if len(params.Query) > 0 {
 		queryPattern := "%" + params.Query + "%"
 		query.Where(
@@ -187,9 +263,8 @@ func (repository *gormMessageThreadRepository) Index(ctx context.Context, userID
 	}
 
 	threads := new([]entities.MessageThread)
-	if err := query.Order("order_timestamp DESC").Limit(params.Limit).Offset(params.Skip).Find(&threads).Error; err != nil {
-		msg := fmt.Sprintf("cannot fetch message threads with owner [%s] and params [%+#v]", owner, params)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	if err := query.Order("order_timestamp DESC").Order("id DESC").Limit(params.Limit).Offset(params.Skip).Find(&threads).Error; err != nil {
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot fetch message threads with owner [%s] and params [%+#v]", owner, params))
 	}
 
 	return threads, nil

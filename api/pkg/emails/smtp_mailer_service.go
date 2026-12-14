@@ -6,8 +6,8 @@ import (
 	"net/smtp"
 
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/NdoleStudio/stacktrace"
 	mail "github.com/jordan-wright/email"
-	"github.com/palantir/stacktrace"
 )
 
 // SMTPConfig is the config for setting up the smtpMailer
@@ -51,7 +51,7 @@ func (mailer *smtpMailer) Send(ctx context.Context, email *Email) (err error) {
 
 	err = e.Send(mailer.address, mailer.auth)
 	if err != nil {
-		return stacktrace.Propagate(err, "cannot send email")
+		return stacktrace.Propagatef(err, "cannot send email")
 	}
 
 	return nil

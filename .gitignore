@@ -10,3 +10,16 @@ android/app/debug/
 android/app/release/
 http-sms-1738-firebase-adminsdk-fbsvc-f850d8a9e8.json
 .codex
+
+tests/firebase-credentials.json
+tests/certs/
+tests/emulator/emulator.exe
+SECURITY_AUDIT_REPORT.md
+
+*.exe
+
+.output
+.agents/
+skills-lock.json
+.worktrees/
+docs/superpowers

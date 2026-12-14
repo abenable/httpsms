@@ -3,24 +3,26 @@ package handlers
 import (
 	"fmt"
 
+	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/httpsms/pkg/requests"
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 	"github.com/google/uuid"
-	"github.com/palantir/stacktrace"
 )
 
 // PhoneAPIKeyHandler handles phone API key http requests
 type PhoneAPIKeyHandler struct {
 	handler
-	logger    telemetry.Logger
-	tracer    telemetry.Tracer
-	validator *validators.PhoneAPIKeyHandlerValidator
-	service   *services.PhoneAPIKeyService
+	logger             telemetry.Logger
+	tracer             telemetry.Tracer
+	validator          *validators.PhoneAPIKeyHandlerValidator
+	service            *services.PhoneAPIKeyService
+	entitlementService *services.EntitlementService
 }
 
 // NewPhoneAPIKeyHandler creates a new PhoneAPIKeyHandler
@@ -29,22 +31,24 @@ func NewPhoneAPIKeyHandler(
 	tracer telemetry.Tracer,
 	validator *validators.PhoneAPIKeyHandlerValidator,
 	service *services.PhoneAPIKeyService,
+	entitlementService *services.EntitlementService,
 ) *PhoneAPIKeyHandler {
 	return &PhoneAPIKeyHandler{
-		logger:    logger.WithService(fmt.Sprintf("%T", &PhoneAPIKeyHandler{})),
-		tracer:    tracer,
-		validator: validator,
-		service:   service,
+		logger:             logger.WithService(fmt.Sprintf("%T", &PhoneAPIKeyHandler{})),
+		tracer:             tracer,
+		validator:          validator,
+		service:            service,
+		entitlementService: entitlementService,
 	}
 }
 
 // RegisterRoutes registers the routes for the PhoneAPIKeyHandler
 func (h *PhoneAPIKeyHandler) RegisterRoutes(app *fiber.App, middlewares ...fiber.Handler) {
 	router := app.Group("/v1/phone-api-keys/")
-	router.Get("/", h.computeRoute(middlewares, h.index)...)
-	router.Post("/", h.computeRoute(middlewares, h.store)...)
-	router.Delete("/:phoneAPIKeyID", h.computeRoute(middlewares, h.delete)...)
-	router.Delete("/:phoneAPIKeyID/phones/:phoneID", h.computeRoute(middlewares, h.deletePhone)...)
+	h.register(router, fiber.MethodGet, "/", middlewares, h.index)
+	h.register(router, fiber.MethodPost, "/", middlewares, h.store)
+	h.register(router, fiber.MethodDelete, "/:phoneAPIKeyID", middlewares, h.delete)
+	h.register(router, fiber.MethodDelete, "/:phoneAPIKeyID/phones/:phoneID", middlewares, h.deletePhone)
 }
 
 // @Summary      Get the phone API keys of a user
@@ -62,27 +66,24 @@ func (h *PhoneAPIKeyHandler) RegisterRoutes(app *fiber.App, middlewares ...fiber
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /phone-api-keys [get]
-func (h *PhoneAPIKeyHandler) index(c *fiber.Ctx) error {
+func (h *PhoneAPIKeyHandler) index(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	var request requests.PhoneAPIKeyIndex
-	if err := c.QueryParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Query(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateIndex(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while fetching phone API keys [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while fetching phone API keys [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching phone API keys")
 	}
 
 	apiKeys, err := h.service.Index(ctx, h.userIDFomContext(c), request.ToIndexParams())
 	if err != nil {
-		msg := fmt.Sprintf("cannot index phone API keys with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot index phone API keys with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -99,30 +100,41 @@ func (h *PhoneAPIKeyHandler) index(c *fiber.Ctx) error {
 // @Success      200 		{object}	responses.PhoneAPIKeyResponse
 // @Failure      400		{object}	responses.BadRequest
 // @Failure 	 401    	{object}	responses.Unauthorized
+// @Failure 	 402		{object}	responses.PaymentRequired
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /phone-api-keys [post]
-func (h *PhoneAPIKeyHandler) store(c *fiber.Ctx) error {
+func (h *PhoneAPIKeyHandler) store(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
+	userID := h.userIDFomContext(c)
+
+	result, err := h.entitlementService.Check(ctx, userID, entities.EntityNamePhoneAPIKey, func() (int, error) {
+		return h.service.CountByUser(ctx, userID)
+	})
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot check entitlement for phone API keys for user [%s]", userID))
+		return h.responseInternalServerError(c)
+	}
+	if !result.Allowed {
+		return h.responsePaymentRequired(c, result.Message)
+	}
+
 	var request requests.PhoneAPIKeyStoreRequest
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateStore(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while updating phones [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while updating phones [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while updating phones")
 	}
 
 	phoneAPIKey, err := h.service.Create(ctx, h.userFromContext(c), request.Name)
 	if err != nil {
-		msg := fmt.Sprintf("cannot update phones with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot update phones with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -143,14 +155,13 @@ func (h *PhoneAPIKeyHandler) store(c *fiber.Ctx) error {
 // @Failure      422  		{object} 	responses.UnprocessableEntity
 // @Failure      500  		{object}  	responses.InternalServerError
 // @Router       /phone-api-keys/{phoneAPIKeyID} [delete]
-func (h *PhoneAPIKeyHandler) delete(c *fiber.Ctx) error {
+func (h *PhoneAPIKeyHandler) delete(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	phoneAPIKeyID := c.Params("phoneAPIKeyID")
 	if errors := h.validator.ValidateUUID(phoneAPIKeyID, "phoneAPIKeyID"); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while deleting a phone API key with ID [%s]", spew.Sdump(errors), phoneAPIKeyID)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while deleting a phone API key with ID [%s]", spew.Sdump(errors), phoneAPIKeyID))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while storing event")
 	}
 
@@ -160,8 +171,7 @@ func (h *PhoneAPIKeyHandler) delete(c *fiber.Ctx) error {
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot delete phone API key with ID [%s] for user with ID [%s]", phoneAPIKeyID, h.userIDFomContext(c))
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete phone API key with ID [%s] for user with ID [%s]", phoneAPIKeyID, h.userIDFomContext(c))))
 		return h.responseInternalServerError(c)
 	}
 
@@ -183,15 +193,14 @@ func (h *PhoneAPIKeyHandler) delete(c *fiber.Ctx) error {
 // @Failure      422  			{object} 	responses.UnprocessableEntity
 // @Failure      500  			{object}  	responses.InternalServerError
 // @Router       /phone-api-keys/{phoneAPIKeyID}/phones/{phoneID} [delete]
-func (h *PhoneAPIKeyHandler) deletePhone(c *fiber.Ctx) error {
+func (h *PhoneAPIKeyHandler) deletePhone(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	phoneAPIKeyID := c.Params("phoneAPIKeyID")
 	phoneID := c.Params("phoneID")
 	if errors := h.mergeErrors(h.validator.ValidateUUID(phoneAPIKeyID, "phoneAPIKeyID"), h.validator.ValidateUUID(phoneID, "phoneID")); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while deleting a phone API key with ID [%s]", spew.Sdump(errors), phoneAPIKeyID)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while deleting a phone API key with ID [%s]", spew.Sdump(errors), phoneAPIKeyID))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while storing event")
 	}
 
@@ -201,8 +210,7 @@ func (h *PhoneAPIKeyHandler) deletePhone(c *fiber.Ctx) error {
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot remove phone with ID [%s] from phone API key with ID [%s] for user with ID [%s]", phoneID, phoneAPIKeyID, h.userIDFomContext(c))
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot remove phone with ID [%s] from phone API key with ID [%s] for user with ID [%s]", phoneID, phoneAPIKeyID, h.userIDFomContext(c))))
 		return h.responseInternalServerError(c)
 	}
 

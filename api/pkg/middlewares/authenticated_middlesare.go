@@ -3,7 +3,7 @@ package middlewares
 import (
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v3"
 )
 
 const (
@@ -18,8 +18,8 @@ const (
 )
 
 // Authenticated checks if the request is authenticated
-func Authenticated(tracer telemetry.Tracer) fiber.Handler {
-	return func(c *fiber.Ctx) error {
+func Authenticated(tracer telemetry.Tracer, afterAuth fiber.Handler) fiber.Handler {
+	return func(c fiber.Ctx) error {
 		_, span := tracer.StartFromFiberCtx(c, "middlewares.Authenticated")
 		defer span.End()
 
@@ -31,6 +31,9 @@ func Authenticated(tracer telemetry.Tracer) fiber.Handler {
 			})
 		}
 
+		if afterAuth != nil {
+			return afterAuth(c)
+		}
 		return c.Next()
 	}
 }

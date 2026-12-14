@@ -2,13 +2,14 @@ package emails
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/events"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/go-hermes/hermes/v2"
-	"github.com/palantir/stacktrace"
 )
 
 type hermesNotificationEmailFactory struct {
@@ -16,6 +17,8 @@ type hermesNotificationEmailFactory struct {
 	config    *HermesGeneratorConfig
 	generator hermes.Hermes
 }
+
+const webhookSendFailedEventPayloadPlaceholder = "__HTTPSMS_WEBHOOK_SEND_FAILED_EVENT_PAYLOAD__"
 
 // NewHermesNotificationEmailFactory creates a new instance of the UserEmailFactory
 func NewHermesNotificationEmailFactory(config *HermesGeneratorConfig) NotificationEmailFactory {
@@ -59,12 +62,12 @@ func (factory *hermesNotificationEmailFactory) DiscordSendFailed(user *entities.
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{
@@ -76,6 +79,8 @@ func (factory *hermesNotificationEmailFactory) DiscordSendFailed(user *entities.
 }
 
 func (factory *hermesNotificationEmailFactory) WebhookSendFailed(user *entities.User, payload *events.WebhookSendFailedPayload) (*Email, error) {
+	formattedPayload, formattedPayloadHTML := formatEventPayload(payload.EventPayload)
+
 	email := hermes.Email{
 		Body: hermes.Body{
 			Title: "Hello",
@@ -89,7 +94,11 @@ func (factory *hermesNotificationEmailFactory) WebhookSendFailed(user *entities.
 				{Key: "Phone Number", Value: factory.formatPhoneNumber(payload.Owner)},
 				{Key: "HTTP Response Code", Value: factory.formatHTTPResponseCode(payload.HTTPResponseStatusCode)},
 				{Key: "Error Message / HTTP Response", Value: payload.ErrorMessage},
-				{Key: "Event Payload", Value: payload.EventPayload},
+				{
+					Key:         "Event Payload",
+					Value:       webhookSendFailedEventPayloadPlaceholder,
+					UnsafeValue: formattedPayloadHTML,
+				},
 			},
 			Actions: []hermes.Action{
 				{
@@ -111,12 +120,16 @@ func (factory *hermesNotificationEmailFactory) WebhookSendFailed(user *entities.
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
-	text, err := factory.generator.GeneratePlainText(email)
+	eventPayloadEntryIndex := len(email.Body.Dictionary) - 1
+	text, err := generateWebhookSendFailedPlainText(func(value string) (string, error) {
+		email.Body.Dictionary[eventPayloadEntryIndex].Value = value
+		return factory.generator.GeneratePlainText(email)
+	}, formattedPayload)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{
@@ -125,6 +138,30 @@ func (factory *hermesNotificationEmailFactory) WebhookSendFailed(user *entities.
 		HTML:    html,
 		Text:    text,
 	}, nil
+}
+
+func generateWebhookSendFailedPlainText(generate func(string) (string, error), formattedPayload string) (string, error) {
+	text, err := generate(webhookSendFailedEventPayloadPlaceholder)
+	if err != nil {
+		return "", err
+	}
+
+	if strings.Contains(text, webhookSendFailedEventPayloadPlaceholder) {
+		// Hermes/html2text collapses dictionary whitespace, so restore the payload after plain-text generation.
+		return replaceWebhookSendFailedEventPayloadPlaceholder(text, formattedPayload), nil
+	}
+
+	// Preserve the real payload if a Hermes change stops carrying the placeholder through unchanged.
+	return generate(formattedPayload)
+}
+
+func replaceWebhookSendFailedEventPayloadPlaceholder(text string, formattedPayload string) string {
+	before, after, found := strings.Cut(text, webhookSendFailedEventPayloadPlaceholder)
+	if !found {
+		return text
+	}
+
+	return before + formattedPayload + after
 }
 
 func (factory *hermesNotificationEmailFactory) MessageExpired(user *entities.User, payload *events.MessageSendExpiredPayload) (*Email, error) {
@@ -161,12 +198,12 @@ func (factory *hermesNotificationEmailFactory) MessageExpired(user *entities.Use
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{
@@ -212,12 +249,12 @@ func (factory *hermesNotificationEmailFactory) MessageFailed(user *entities.User
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{

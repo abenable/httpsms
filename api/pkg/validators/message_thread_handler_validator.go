@@ -48,6 +48,10 @@ func (validator *MessageThreadHandlerValidator) ValidateMessageThreadIndex(_ con
 				"required",
 				"in:true,false",
 			},
+			"unread_only": []string{
+				"required",
+				"in:true,false",
+			},
 			"query": []string{
 				"max:100",
 			},
@@ -72,5 +76,13 @@ func (validator *MessageThreadHandlerValidator) ValidateUpdate(_ context.Context
 		},
 	})
 
-	return v.ValidateStruct()
+	errors := v.ValidateStruct()
+	if request.IsArchived == nil && request.UnreadCount == nil {
+		if errors == nil {
+			errors = url.Values{}
+		}
+		errors.Add("payload", "at least one of is_archived or unread_count is required")
+	}
+
+	return errors
 }
