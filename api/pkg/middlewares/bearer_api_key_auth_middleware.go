@@ -6,15 +6,15 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // BearerAPIKeyAuth authenticates an API key using the Bearer header
 func BearerAPIKeyAuth(logger telemetry.Logger, tracer telemetry.Tracer, userRepository repositories.UserRepository) fiber.Handler {
 	logger = logger.WithService("middlewares.APIKeyAuth")
 
-	return func(c *fiber.Ctx) error {
+	return func(c fiber.Ctx) error {
 		ctx, span, ctxLogger := tracer.StartFromFiberCtxWithLogger(c, logger, "middlewares.APIKeyAuth")
 		defer span.End()
 
@@ -26,7 +26,7 @@ func BearerAPIKeyAuth(logger telemetry.Logger, tracer telemetry.Tracer, userRepo
 
 		authUser, err := userRepository.LoadAuthContext(ctx, apiKey)
 		if err != nil {
-			ctxLogger.Error(stacktrace.Propagate(err, fmt.Sprintf("cannot load user with api key [%s] using header [%s]", apiKey, c.Get(authHeaderBearer))))
+			ctxLogger.Error(stacktrace.Propagatef(err, "cannot load user with api key [%s] using header [%s]", apiKey, c.Get(authHeaderBearer)))
 			return c.Next()
 		}
 

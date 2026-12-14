@@ -11,11 +11,12 @@ import (
 
 	"go.opentelemetry.io/otel/metric"
 	semconv "go.opentelemetry.io/otel/semconv/v1.18.0"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/NdoleStudio/httpsms/pkg/events"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
+	"github.com/NdoleStudio/stacktrace"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
-	"github.com/palantir/stacktrace"
 )
 
 // EventDispatcher dispatches a new event
@@ -52,8 +53,7 @@ func (dispatcher *EventDispatcher) DispatchSync(ctx context.Context, event cloud
 	defer span.End()
 
 	if err := event.Validate(); err != nil {
-		msg := fmt.Sprintf("cannot dispatch event with ID [%s] and type [%s] because it is invalid", event.ID(), event.Type())
-		return dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot dispatch event with ID [%s] and type [%s] because it is invalid", event.ID(), event.Type()))
 	}
 
 	dispatcher.Publish(ctx, event)
@@ -66,19 +66,16 @@ func (dispatcher *EventDispatcher) DispatchWithTimeout(ctx context.Context, even
 	defer span.End()
 
 	if err = event.Validate(); err != nil {
-		msg := fmt.Sprintf("cannot dispatch event with ID [%s] and type [%s] because it is invalid", event.ID(), event.Type())
-		return queueID, dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return queueID, dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot dispatch event with ID [%s] and type [%s] because it is invalid", event.ID(), event.Type()))
 	}
 
 	task, err := dispatcher.createCloudTask(event)
 	if err != nil {
-		msg := fmt.Sprintf("cannot create cloud task for event [%s] with id [%s]", event.Type(), event.ID())
-		return queueID, dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return queueID, dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot create cloud task for event [%s] with id [%s]", event.Type(), event.ID()))
 	}
 
 	if queueID, err = dispatcher.enqueue(ctx, event, task, timeout); err != nil {
-		msg := fmt.Sprintf("cannot enqueue event with ID [%s] and type [%s]", event.ID(), event.Type())
-		return queueID, dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return queueID, dispatcher.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot enqueue event with ID [%s] and type [%s]", event.ID(), event.Type()))
 	}
 
 	return queueID, nil
@@ -90,9 +87,10 @@ func (dispatcher *EventDispatcher) enqueue(ctx context.Context, event cloudevent
 
 	queueID, err := dispatcher.queue.Enqueue(ctx, task, timeout)
 	if errors.Is(err, context.DeadlineExceeded) {
-		msg := fmt.Sprintf("cannot enqueue event with ID [%s] and type [%s] to [%T]", event.ID(), event.Type(), dispatcher.queue)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot enqueue event with ID [%s] and type [%s] to [%T]", event.ID(), event.Type(), dispatcher.queue))
 		queueID, err = fmt.Sprintf("local-%s", event.ID()), nil
+		event = event.Clone()
+		event.SetExtension(events.ExtensionQueueTaskID, queueID)
 		time.AfterFunc(timeout, func() {
 			dispatcher.Publish(ctx, event)
 		})
@@ -119,12 +117,12 @@ func (dispatcher *EventDispatcher) Subscribe(eventType string, listener events.E
 
 // Publish an event to subscribers
 func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevents.Event) {
-	ctx, span := dispatcher.tracer.Start(ctx)
+	ctx, span, ctxLogger := dispatcher.tracer.StartWithLogger(ctx, dispatcher.logger)
 	defer span.End()
 
-	start := time.Now()
+	dispatcher.addCloudEventAttributes(span, event)
 
-	ctxLogger := dispatcher.tracer.CtxLogger(dispatcher.logger, span)
+	start := time.Now()
 
 	subscribers, ok := dispatcher.listeners[event.Type()]
 	if !ok {
@@ -137,8 +135,7 @@ func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevent
 		wg.Add(1)
 		go func(ctx context.Context, sub events.EventListener) {
 			if err := sub(ctx, event); err != nil {
-				msg := fmt.Sprintf("subscriber [%T] cannot handle event [%s]", sub, event.Type())
-				ctxLogger.Error(stacktrace.Propagate(err, msg))
+				ctxLogger.Error(stacktrace.Propagatef(err, "subscriber [%T] cannot handle event [%s]", sub, event.Type()))
 			}
 			wg.Done()
 		}(ctx, sub)
@@ -148,7 +145,7 @@ func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevent
 
 	dispatcher.meter.Record(
 		ctx,
-		float64(time.Since(start).Microseconds())/1000,
+		float64(time.Since(start).Milliseconds()),
 		metric.WithAttributes(
 			semconv.CloudeventsEventType(event.Type()),
 			semconv.CloudeventsEventSpecVersion(event.SpecVersion()),
@@ -156,10 +153,19 @@ func (dispatcher *EventDispatcher) Publish(ctx context.Context, event cloudevent
 	)
 }
 
+func (dispatcher *EventDispatcher) addCloudEventAttributes(span trace.Span, event cloudevents.Event) {
+	span.SetAttributes(
+		semconv.CloudeventsEventType(event.Type()),
+		semconv.CloudeventsEventID(event.ID()),
+		semconv.CloudeventsEventSource(event.Source()),
+		semconv.CloudeventsEventSpecVersion(event.SpecVersion()),
+	)
+}
+
 func (dispatcher *EventDispatcher) createCloudTask(event cloudevents.Event) (*PushQueueTask, error) {
 	eventContent, err := json.Marshal(event)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, fmt.Sprintf("cannot marshall [%T] with ID [%s]", event, event.ID()))
+		return nil, stacktrace.Propagatef(err, "cannot marshall [%T] with ID [%s]", event, event.ID())
 	}
 
 	return &PushQueueTask{

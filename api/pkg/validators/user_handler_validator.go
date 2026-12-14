@@ -9,7 +9,7 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/requests"
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/thedevsaddam/govalidator"
 )
 
@@ -112,8 +112,7 @@ func (validator *UserHandlerValidator) ValidatePaymentInvoice(ctx context.Contex
 
 	payments, err := validator.service.GetSubscriptionPayments(ctx, userID)
 	if err != nil {
-		msg := fmt.Sprintf("cannot get subscription payments for user with ID [%s]", userID)
-		ctxLogger.Error(validator.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(validator.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot get subscription payments for user with ID [%s]", userID)))
 		validationErrors.Add("subscriptionInvoiceID", "failed to validate subscription payment invoice ID")
 		return validationErrors
 	}

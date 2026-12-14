@@ -5,14 +5,19 @@ import (
 	"time"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/go-hermes/hermes/v2"
-	"github.com/palantir/stacktrace"
 )
 
 type hermesUserEmailFactory struct {
 	factory
 	config    *HermesGeneratorConfig
 	generator hermes.Hermes
+}
+
+// formatBillingDate renders a date like "19 June 2026" in the user's timezone.
+func formatBillingDate(t time.Time, location *time.Location) string {
+	return t.In(location).Format("2 January 2006")
 }
 
 func (factory *hermesUserEmailFactory) APIKeyRotated(emailAddress string, timestamp time.Time, timezone string) (*Email, error) {
@@ -47,12 +52,12 @@ func (factory *hermesUserEmailFactory) APIKeyRotated(emailAddress string, timest
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{
@@ -64,11 +69,12 @@ func (factory *hermesUserEmailFactory) APIKeyRotated(emailAddress string, timest
 }
 
 // UsageLimitExceeded is the email sent when the plan limit is reached
-func (factory *hermesUserEmailFactory) UsageLimitExceeded(user *entities.User) (*Email, error) {
+func (factory *hermesUserEmailFactory) UsageLimitExceeded(user *entities.User, usage *entities.BillingUsage) (*Email, error) {
 	email := hermes.Email{
 		Body: hermes.Body{
 			Intros: []string{
-				fmt.Sprintf("You have exceeded your limit of %d messages on your %s plan.", user.SubscriptionName.Limit(), user.SubscriptionName),
+				fmt.Sprintf("You've reached your limit of %s messages on the %s plan, so new messages will not be processed until your usage resets.", factory.formatQuantity(user.SubscriptionName.Limit()), user.SubscriptionName),
+				fmt.Sprintf("Between %s and %s you sent %s messages and received %s, for a total of %s.", formatBillingDate(usage.StartTimestamp, user.Location()), formatBillingDate(usage.EndTimestamp, user.Location()), factory.formatQuantity(usage.SentMessages), factory.formatQuantity(usage.ReceivedMessages), factory.formatQuantity(usage.TotalMessages())),
 			},
 			Actions: []hermes.Action{
 				{
@@ -91,12 +97,12 @@ func (factory *hermesUserEmailFactory) UsageLimitExceeded(user *entities.User) (
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{
@@ -113,8 +119,8 @@ func (factory *hermesUserEmailFactory) UsageLimitAlert(user *entities.User, usag
 	email := hermes.Email{
 		Body: hermes.Body{
 			Intros: []string{
-				fmt.Sprintf("This is a friendly notification that you have exceeded %d%% of your monthly SMS limit on the %s plan.", percent, user.SubscriptionName),
-				fmt.Sprintf("You have sent %d messages and received %d messages using httpSMS this month.", usage.SentMessages, usage.ReceivedMessages),
+				fmt.Sprintf("This is a friendly heads-up that you've used %d%% of your monthly SMS limit on the %s plan.", percent, user.SubscriptionName),
+				fmt.Sprintf("Between %s and %s you sent %s messages and received %s, for a total of %s out of your %s message limit.", formatBillingDate(usage.StartTimestamp, user.Location()), formatBillingDate(usage.EndTimestamp, user.Location()), factory.formatQuantity(usage.SentMessages), factory.formatQuantity(usage.ReceivedMessages), factory.formatQuantity(usage.TotalMessages()), factory.formatQuantity(user.SubscriptionName.Limit())),
 			},
 			Actions: []hermes.Action{
 				{
@@ -137,12 +143,12 @@ func (factory *hermesUserEmailFactory) UsageLimitAlert(user *entities.User, usag
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{
@@ -195,12 +201,12 @@ func (factory *hermesUserEmailFactory) PhoneDead(user *entities.User, lastHeartb
 
 	html, err := factory.generator.GenerateHTML(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate html email")
+		return nil, stacktrace.Propagatef(err, "cannot generate html email")
 	}
 
 	text, err := factory.generator.GeneratePlainText(email)
 	if err != nil {
-		return nil, stacktrace.Propagate(err, "cannot generate text email")
+		return nil, stacktrace.Propagatef(err, "cannot generate text email")
 	}
 
 	return &Email{

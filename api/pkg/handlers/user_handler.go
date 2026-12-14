@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/NdoleStudio/httpsms/pkg/requests"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
@@ -9,8 +10,8 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // UserHandler handles user http requests.
@@ -39,15 +40,15 @@ func NewUserHandler(
 
 // RegisterRoutes registers the routes for the MessageHandler
 func (h *UserHandler) RegisterRoutes(router fiber.Router, middlewares ...fiber.Handler) {
-	router.Get("/v1/users/me", h.computeRoute(middlewares, h.Show)...)
-	router.Put("/v1/users/me", h.computeRoute(middlewares, h.Update)...)
-	router.Delete("/v1/users/me", h.computeRoute(middlewares, h.Delete)...)
-	router.Delete("/v1/users/:userID/api-keys", h.computeRoute(middlewares, h.DeleteAPIKey)...)
-	router.Put("/v1/users/:userID/notifications", h.computeRoute(middlewares, h.UpdateNotifications)...)
-	router.Get("/v1/users/subscription-update-url", h.computeRoute(middlewares, h.subscriptionUpdateURL)...)
-	router.Delete("/v1/users/subscription", h.computeRoute(middlewares, h.cancelSubscription)...)
-	router.Get("/v1/users/subscription/payments", h.computeRoute(middlewares, h.subscriptionPayments)...)
-	router.Post("/v1/users/subscription/invoices/:subscriptionInvoiceID", h.computeRoute(middlewares, h.subscriptionInvoice)...)
+	h.register(router, fiber.MethodGet, "/v1/users/me", middlewares, h.Show)
+	h.register(router, fiber.MethodPut, "/v1/users/me", middlewares, h.Update)
+	h.register(router, fiber.MethodDelete, "/v1/users/me", middlewares, h.Delete)
+	h.register(router, fiber.MethodDelete, "/v1/users/:userID/api-keys", middlewares, h.DeleteAPIKey)
+	h.register(router, fiber.MethodPut, "/v1/users/:userID/notifications", middlewares, h.UpdateNotifications)
+	h.register(router, fiber.MethodGet, "/v1/users/subscription-update-url", middlewares, h.subscriptionUpdateURL)
+	h.register(router, fiber.MethodDelete, "/v1/users/subscription", middlewares, h.cancelSubscription)
+	h.register(router, fiber.MethodGet, "/v1/users/subscription/payments", middlewares, h.subscriptionPayments)
+	h.register(router, fiber.MethodPost, "/v1/users/subscription/invoices/:subscriptionInvoiceID", middlewares, h.subscriptionInvoice)
 }
 
 // Show returns an entities.User
@@ -63,15 +64,14 @@ func (h *UserHandler) RegisterRoutes(router fiber.Router, middlewares ...fiber.H
 // @Failure      422	{object}		responses.UnprocessableEntity
 // @Failure      500	{object}		responses.InternalServerError
 // @Router       /users/me [get]
-func (h *UserHandler) Show(c *fiber.Ctx) error {
+func (h *UserHandler) Show(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	authUser := h.userFromContext(c)
 	user, err := h.service.Get(ctx, c.OriginalURL(), authUser)
 	if err != nil {
-		msg := fmt.Sprintf("cannot get user with ID [%s]", authUser.ID)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get user with ID [%s]", authUser.ID))
 		return h.responseInternalServerError(c)
 	}
 
@@ -92,29 +92,26 @@ func (h *UserHandler) Show(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/me [put]
-func (h *UserHandler) Update(c *fiber.Ctx) error {
+func (h *UserHandler) Update(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
 	ctxLogger := h.tracer.CtxLogger(h.logger, span)
 
 	var request requests.UserUpdate
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateUpdate(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while updating user [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while updating user [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while updating user")
 	}
 
 	user, err := h.service.Update(ctx, c.OriginalURL(), h.userFromContext(c), request.ToUpdateParams())
 	if err != nil {
-		msg := fmt.Sprintf("cannot update user with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot update user with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -132,13 +129,12 @@ func (h *UserHandler) Update(c *fiber.Ctx) error {
 // @Failure 	 401    	{object}	responses.Unauthorized
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/me [delete]
-func (h *UserHandler) Delete(c *fiber.Ctx) error {
+func (h *UserHandler) Delete(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	if err := h.service.Delete(ctx, c.OriginalURL(), h.userIDFomContext(c)); err != nil {
-		msg := fmt.Sprintf("cannot delete user user with ID [%s]", h.userIDFomContext(c))
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot delete user user with ID [%s]", h.userIDFomContext(c)))
 		return h.responseInternalServerError(c)
 	}
 
@@ -160,21 +156,19 @@ func (h *UserHandler) Delete(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/{userID}/notifications [put]
-func (h *UserHandler) UpdateNotifications(c *fiber.Ctx) error {
+func (h *UserHandler) UpdateNotifications(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	var request requests.UserNotificationUpdate
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	user, err := h.service.UpdateNotificationSettings(ctx, h.userIDFomContext(c), request.ToUserNotificationUpdateParams())
 	if err != nil {
-		msg := fmt.Sprintf("cannot update notification for [%T] with ID [%s]", user, h.userIDFomContext(c))
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot update notification for [%T] with ID [%s]", user, h.userIDFomContext(c))))
 		return h.responseInternalServerError(c)
 	}
 
@@ -193,7 +187,7 @@ func (h *UserHandler) UpdateNotifications(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/subscription-update-url 	[get]
-func (h *UserHandler) subscriptionUpdateURL(c *fiber.Ctx) error {
+func (h *UserHandler) subscriptionUpdateURL(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
@@ -202,8 +196,7 @@ func (h *UserHandler) subscriptionUpdateURL(c *fiber.Ctx) error {
 
 	url, err := h.service.GetSubscriptionUpdateURL(ctx, authUser.ID)
 	if err != nil {
-		msg := fmt.Sprintf("cannot get user with ID [%s]", authUser.ID)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get subscription update URL for user with ID [%s]", authUser.ID))
 		return h.responseInternalServerError(c)
 	}
 
@@ -222,7 +215,7 @@ func (h *UserHandler) subscriptionUpdateURL(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/subscription 	[delete]
-func (h *UserHandler) cancelSubscription(c *fiber.Ctx) error {
+func (h *UserHandler) cancelSubscription(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
@@ -231,8 +224,7 @@ func (h *UserHandler) cancelSubscription(c *fiber.Ctx) error {
 
 	err := h.service.InitiateSubscriptionCancel(ctx, authUser.ID)
 	if err != nil {
-		msg := fmt.Sprintf("cannot get user with ID [%s]", authUser.ID)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get user with ID [%s]", authUser.ID))
 		return h.responseInternalServerError(c)
 	}
 
@@ -253,7 +245,7 @@ func (h *UserHandler) cancelSubscription(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/{userID}/api-keys [delete]
-func (h *UserHandler) DeleteAPIKey(c *fiber.Ctx) error {
+func (h *UserHandler) DeleteAPIKey(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
@@ -265,8 +257,7 @@ func (h *UserHandler) DeleteAPIKey(c *fiber.Ctx) error {
 
 	user, err := h.service.RotateAPIKey(ctx, c.OriginalURL(), h.userIDFomContext(c))
 	if err != nil {
-		msg := fmt.Sprintf("cannot rotate the api key for [%T] with ID [%s]", user, h.userIDFomContext(c))
-		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+		ctxLogger.Error(h.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot rotate the api key for [%T] with ID [%s]", user, h.userIDFomContext(c))))
 		return h.responseInternalServerError(c)
 	}
 
@@ -286,14 +277,13 @@ func (h *UserHandler) DeleteAPIKey(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /users/subscription/payments [get]
-func (h *UserHandler) subscriptionPayments(c *fiber.Ctx) error {
+func (h *UserHandler) subscriptionPayments(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	invoices, err := h.service.GetSubscriptionPayments(ctx, h.userIDFomContext(c))
 	if err != nil {
-		msg := fmt.Sprintf("cannot get current subscription invoices for user [%s]", h.userFromContext(c))
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get current subscription invoices for user [%s]", h.userFromContext(c)))
 		return h.responseInternalServerError(c)
 	}
 
@@ -315,33 +305,36 @@ func (h *UserHandler) subscriptionPayments(c *fiber.Ctx) error {
 // @Failure      422					{object}	responses.UnprocessableEntity
 // @Failure      500					{object}	responses.InternalServerError
 // @Router       /users/subscription/invoices/{subscriptionInvoiceID} [post]
-func (h *UserHandler) subscriptionInvoice(c *fiber.Ctx) error {
+func (h *UserHandler) subscriptionInvoice(c fiber.Ctx) error {
 	ctx, span, ctxLogger := h.tracer.StartFromFiberCtxWithLogger(c, h.logger)
 	defer span.End()
 
 	var request requests.UserPaymentInvoice
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.Body(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.Body(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	request.SubscriptionInvoiceID = c.Params("subscriptionInvoiceID")
 	if errors := h.validator.ValidatePaymentInvoice(ctx, h.userIDFomContext(c), request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while validating subscription payment invoice request [%s]", spew.Sdump(errors), c.Body())
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while validating subscription payment invoice request [%s]", spew.Sdump(errors), c.Body()))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while generating payment invoice")
 	}
 
-	data, err := h.service.GenerateReceipt(ctx, request.UserInvoiceGenerateParams(h.userIDFomContext(c)))
+	reader, err := h.service.GenerateReceipt(ctx, request.UserInvoiceGenerateParams(h.userIDFomContext(c)))
 	if err != nil {
-		msg := fmt.Sprintf("cannot generate receipt for invoice ID [%s] and user [%s]", request.SubscriptionInvoiceID, h.userFromContext(c))
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot generate receipt for invoice ID [%s] and user [%s]", request.SubscriptionInvoiceID, h.userFromContext(c)))
 		return h.responseInternalServerError(c)
 	}
 
 	c.Set(fiber.HeaderContentType, "application/pdf")
 	c.Set(fiber.HeaderContentDisposition, fmt.Sprintf("attachment; filename=\"httpsms.com - %s.pdf\"", request.SubscriptionInvoiceID))
 
-	return c.SendStream(data)
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot read invoice data with ID [%s] for user with ID [%s]", request.SubscriptionInvoiceID, h.userIDFomContext(c)))
+		return h.responseInternalServerError(c)
+	}
+
+	return c.Send(data)
 }

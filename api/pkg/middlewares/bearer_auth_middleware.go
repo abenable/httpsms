@@ -8,14 +8,14 @@ import (
 	"firebase.google.com/go/auth"
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // BearerAuth authenticates a user based on the bearer token
 func BearerAuth(logger telemetry.Logger, tracer telemetry.Tracer, authClient *auth.Client) fiber.Handler {
 	logger = logger.WithService("middlewares.BearerAuth")
-	return func(c *fiber.Ctx) error {
+	return func(c fiber.Ctx) error {
 		_, span := tracer.StartFromFiberCtx(c, "middlewares.BearerAuth")
 		defer span.End()
 
@@ -33,8 +33,7 @@ func BearerAuth(logger telemetry.Logger, tracer telemetry.Tracer, authClient *au
 
 		token, err := authClient.VerifyIDToken(context.Background(), authToken)
 		if err != nil {
-			msg := fmt.Sprintf("invalid firebase id token [%s]", authToken)
-			ctxLogger.Warn(tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg)))
+			ctxLogger.Warn(tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "invalid firebase id token [%s]", authToken)))
 			return c.Next()
 		}
 

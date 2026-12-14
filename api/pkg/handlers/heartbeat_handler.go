@@ -10,9 +10,9 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/services"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	"github.com/NdoleStudio/stacktrace"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/gofiber/fiber/v2"
-	"github.com/palantir/stacktrace"
+	"github.com/gofiber/fiber/v3"
 )
 
 // HeartbeatHandler handles heartbeat http requests.
@@ -41,12 +41,12 @@ func NewHeartbeatHandler(
 
 // RegisterRoutes registers the routes for the HeartbeatHandler
 func (h *HeartbeatHandler) RegisterRoutes(router fiber.Router, middlewares ...fiber.Handler) {
-	router.Get("/v1/heartbeats", h.computeRoute(middlewares, h.Index)...)
+	h.register(router, fiber.MethodGet, "/v1/heartbeats", middlewares, h.Index)
 }
 
 // RegisterPhoneAPIKeyRoutes registers the routes for the HeartbeatHandler
 func (h *HeartbeatHandler) RegisterPhoneAPIKeyRoutes(router fiber.Router, middlewares ...fiber.Handler) {
-	router.Post("/v1/heartbeats", h.computeRoute(middlewares, h.Store)...)
+	h.register(router, fiber.MethodPost, "/v1/heartbeats", middlewares, h.Store)
 }
 
 // Index returns the heartbeats of a phone number
@@ -66,29 +66,26 @@ func (h *HeartbeatHandler) RegisterPhoneAPIKeyRoutes(router fiber.Router, middle
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /heartbeats [get]
-func (h *HeartbeatHandler) Index(c *fiber.Ctx) error {
+func (h *HeartbeatHandler) Index(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
 	ctxLogger := h.tracer.CtxLogger(h.logger, span)
 
 	var request requests.HeartbeatIndex
-	if err := c.QueryParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Query(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateIndex(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while fetching heartbeats [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while fetching heartbeats [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while fetching heartbeats")
 	}
 
 	heartbeats, err := h.service.Index(ctx, h.userIDFomContext(c), request.Owner, request.ToIndexParams())
 	if err != nil {
-		msg := fmt.Sprintf("cannot get messgaes with params [%+#v]", request)
-		ctxLogger.Error(stacktrace.Propagate(err, msg))
+		ctxLogger.Error(stacktrace.Propagatef(err, "cannot get heartbeats with params [%+#v]", request))
 		return h.responseInternalServerError(c)
 	}
 
@@ -109,28 +106,26 @@ func (h *HeartbeatHandler) Index(c *fiber.Ctx) error {
 // @Failure      422		{object}	responses.UnprocessableEntity
 // @Failure      500		{object}	responses.InternalServerError
 // @Router       /heartbeats [post]
-func (h *HeartbeatHandler) Store(c *fiber.Ctx) error {
+func (h *HeartbeatHandler) Store(c fiber.Ctx) error {
 	ctx, span := h.tracer.StartFromFiberCtx(c)
 	defer span.End()
 
 	ctxLogger := h.tracer.CtxLogger(h.logger, span)
 
 	var request requests.HeartbeatStore
-	if err := c.BodyParser(&request); err != nil {
-		msg := fmt.Sprintf("cannot marshall params [%s] into %T", c.OriginalURL(), request)
-		ctxLogger.Warn(stacktrace.Propagate(err, msg))
+	if err := c.Bind().Body(&request); err != nil {
+		ctxLogger.Warn(stacktrace.Propagatef(err, "cannot marshall params [%s] into %T", c.OriginalURL(), request))
 		return h.responseBadRequest(c, err)
 	}
 
 	if errors := h.validator.ValidateStore(ctx, request.Sanitize()); len(errors) != 0 {
-		msg := fmt.Sprintf("validation errors [%s], while storing heartbeat [%+#v]", spew.Sdump(errors), request)
-		ctxLogger.Warn(stacktrace.NewError(msg))
+		ctxLogger.Warn(stacktrace.NewErrorf("validation errors [%s], while storing heartbeat [%+#v]", spew.Sdump(errors), request))
 		return h.responseUnprocessableEntity(c, errors, "validation errors while storing heartbeat")
 	}
 
 	for _, phoneNumber := range request.PhoneNumbers {
 		if !h.authorizePhoneAPIKey(c, phoneNumber) {
-			ctxLogger.Warn(stacktrace.NewError(fmt.Sprintf("phone API Key ID [%s] is not authorized to store heartbeat for phone number [%s]", h.userFromContext(c).PhoneAPIKeyID, phoneNumber)))
+			ctxLogger.Warn(stacktrace.NewErrorf("phone API Key ID [%s] is not authorized to store heartbeat for phone number [%s]", h.userFromContext(c).PhoneAPIKeyID, phoneNumber))
 			return h.responsePhoneAPIKeyUnauthorized(c, phoneNumber, h.userFromContext(c))
 		}
 	}
@@ -144,8 +139,7 @@ func (h *HeartbeatHandler) Store(c *fiber.Ctx) error {
 		go func(input services.HeartbeatStoreParams, index int) {
 			response, err := h.service.Store(ctx, input)
 			if err != nil {
-				msg := fmt.Sprintf("cannot store heartbeat with params [%+#v]", request)
-				ctxLogger.Error(stacktrace.Propagate(err, msg))
+				ctxLogger.Error(stacktrace.Propagatef(err, "cannot store heartbeat with params [%+#v]", request))
 			}
 			responses[index] = response
 			wg.Done()

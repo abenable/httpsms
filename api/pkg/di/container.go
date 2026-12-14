@@ -4,27 +4,29 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"cloud.google.com/go/compute/metadata"
+	"github.com/NdoleStudio/httpsms/docs"
 	plunk "github.com/NdoleStudio/plunk-go"
 	"github.com/pusher/pusher-http-go/v5"
-	"gorm.io/driver/sqlite"
-
-	"github.com/NdoleStudio/httpsms/docs"
 
 	otelMetric "go.opentelemetry.io/otel/metric"
 
 	"github.com/dgraph-io/ristretto/v2"
 
-	"github.com/gofiber/contrib/otelfiber"
+	otelfiber "github.com/gofiber/contrib/v3/otel"
 	"gorm.io/plugin/opentelemetry/tracing"
 
 	"github.com/NdoleStudio/httpsms/pkg/discord"
 
+	"cloud.google.com/go/storage"
 	mexporter "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric"
 	cloudtrace "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/trace"
 	"github.com/NdoleStudio/httpsms/pkg/cache"
@@ -36,8 +38,6 @@ import (
 
 	"github.com/NdoleStudio/go-otelroundtripper"
 
-	"github.com/jinzhu/now"
-
 	"github.com/uptrace/uptrace-go/uptrace"
 
 	"github.com/NdoleStudio/httpsms/pkg/emails"
@@ -45,10 +45,13 @@ import (
 	cloudtasks "cloud.google.com/go/cloudtasks/apiv2"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
 	semconv "go.opentelemetry.io/otel/semconv/v1.10.0"
 
-	"firebase.google.com/go/messaging"
+	axiomzerolog "github.com/axiomhq/axiom-go/adapters/zerolog"
 	"github.com/hirosassa/zerodriver"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/sdk/trace"
@@ -58,56 +61,74 @@ import (
 	"github.com/NdoleStudio/httpsms/pkg/middlewares"
 	"google.golang.org/api/option"
 
-	"github.com/gofiber/fiber/v2/middleware/cors"
+	"github.com/gofiber/fiber/v3/middleware/compress"
+	"github.com/gofiber/fiber/v3/middleware/cors"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/listeners"
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
 	"github.com/NdoleStudio/httpsms/pkg/services"
-	"github.com/gofiber/fiber/v2"
-	fiberLogger "github.com/gofiber/fiber/v2/middleware/logger"
-	"github.com/gofiber/swagger"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
+	swagger "github.com/gofiber/contrib/v3/swaggo"
+	"github.com/gofiber/fiber/v3"
+	fiberLogger "github.com/gofiber/fiber/v3/middleware/logger"
 	ttlCache "github.com/patrickmn/go-cache"
 	"gorm.io/gorm"
 
 	"github.com/NdoleStudio/httpsms/pkg/handlers"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
 	"github.com/NdoleStudio/httpsms/pkg/validators"
+	mongoDriver "go.mongodb.org/mongo-driver/v2/mongo"
 	"gorm.io/driver/postgres"
 	gormLogger "gorm.io/gorm/logger"
 )
 
 // Container is used to resolve services at runtime
 type Container struct {
-	projectID       string
-	db              *gorm.DB
-	dedicatedDB     *gorm.DB
-	version         string
-	app             *fiber.App
-	eventDispatcher *services.EventDispatcher
-	logger          telemetry.Logger
+	projectID             string
+	db                    *gorm.DB
+	dedicatedDB           *gorm.DB
+	mongoDB               *mongoDriver.Database
+	version               string
+	app                   *fiber.App
+	eventDispatcher       *services.EventDispatcher
+	logger                telemetry.Logger
+	attachmentRepository  repositories.AttachmentRepository
+	contactService        *services.ContactService
+	userRistrettoCache    *ristretto.Cache[string, entities.AuthContext]
+	phoneRistrettoCache   *ristretto.Cache[string, *entities.Phone]
+	contactRistrettoCache *ristretto.Cache[string, services.ContactCacheEntry]
+	inMemoryCache         cache.Cache
+	rateLimitService      *services.RateLimitService
+	rateLimitMiddleware   fiber.Handler
+	redisClient           *redis.Client
+	rateLimitRedisClient  *redis.Client
+	closeOnce             sync.Once
 }
 
 // NewLiteContainer creates a Container without any routes or listeners
 func NewLiteContainer() (container *Container) {
-	// Set location to UTC
-	now.DefaultConfig = &now.Config{
-		TimeLocation: time.UTC,
-	}
-
 	return &Container{
 		logger: logger(3).WithService(fmt.Sprintf("%T", container)),
 	}
 }
 
+// Close gracefully shuts down container resources
+func (container *Container) Close() {
+	container.closeOnce.Do(func() {
+		if container.rateLimitRedisClient != nil {
+			container.logger.Info("closing rate limit Redis client after HTTP shutdown")
+			if err := container.rateLimitRedisClient.Close(); err != nil {
+				container.logger.Error(stacktrace.Propagatef(err, "cannot close rate limit Redis client"))
+				return
+			}
+			container.logger.Info("rate limit Redis client shutdown complete")
+		}
+	})
+}
+
 // NewContainer creates a new dependency injection container
 func NewContainer(projectID string, version string) (container *Container) {
-	// Set location to UTC
-	now.DefaultConfig = &now.Config{
-		TimeLocation: time.UTC,
-	}
-
 	container = &Container{
 		projectID: projectID,
 		version:   version,
@@ -118,18 +139,25 @@ func NewContainer(projectID string, version string) (container *Container) {
 
 	container.RegisterMessageListeners()
 	container.RegisterMessageRoutes()
+	container.RegisterAttachmentRoutes()
 	container.RegisterBulkMessageRoutes()
 
 	container.RegisterMessageThreadRoutes()
 	container.RegisterMessageThreadListeners()
 
+	container.RegisterContactRoutes()
+	container.RegisterContactListeners()
+
 	container.RegisterHeartbeatRoutes()
 	container.RegisterHeartbeatListeners()
 
 	container.RegisterUserRoutes()
+	container.RegisterMessageSendScheduleRoutes()
+	container.RegisterMessageSendScheduleListeners()
 	container.RegisterUserListeners()
 
 	container.RegisterPhoneRoutes()
+	container.RegisterPhoneListeners()
 
 	container.RegisterEventRoutes()
 
@@ -172,23 +200,53 @@ func (container *Container) App() (app *fiber.App) {
 
 	app = fiber.New()
 
+	// Health check endpoint registered before middleware for reliable Docker health checks
+	app.Get("/health", func(c fiber.Ctx) error {
+		return c.SendStatus(fiber.StatusOK)
+	})
+
+	app.Use(compress.New(compress.Config{
+		Level: compress.LevelBestCompression,
+	}))
+
 	if os.Getenv("USE_HTTP_LOGGER") == "true" {
 		app.Use(fiberLogger.New())
 	}
 
-	app.Use(otelfiber.Middleware())
-	app.Use(cors.New(
-		cors.Config{
-			AllowOrigins:     getEnvWithDefault("CORS_ALLOW_ORIGINS", "*"),
-			AllowHeaders:     getEnvWithDefault("CORS_ALLOW_HEADERS", "*"),
-			AllowMethods:     getEnvWithDefault("CORS_ALLOW_METHODS", "GET,POST,PUT,DELETE,OPTIONS"),
-			AllowCredentials: false,
-			ExposeHeaders:    getEnvWithDefault("CORS_EXPOSE_HEADERS", "*"),
-		}),
+	rateLimitEnabled := os.Getenv("RATE_LIMIT_ENABLED") == "true"
+	var metricOptions []otelfiber.Option
+	if rateLimitEnabled {
+		metricOptions = append(metricOptions, otelfiber.WithCustomResponseMetricAttributes(middlewares.SubscriptionPlanMetricAttributes))
+	}
+	app.Use(otelfiber.New(metricOptions...))
+	app.Use(
+		cors.New(
+			cors.Config{
+				AllowOrigins:     splitCommaEnv("CORS_ALLOW_ORIGINS", "*"),
+				AllowHeaders:     splitCommaEnv("CORS_ALLOW_HEADERS", "*"),
+				AllowMethods:     splitCommaEnv("CORS_ALLOW_METHODS", "GET,POST,PUT,DELETE,OPTIONS"),
+				AllowCredentials: false,
+				ExposeHeaders:    splitCommaEnv("CORS_EXPOSE_HEADERS", "*"),
+			},
+		),
 	)
 	app.Use(middlewares.HTTPRequestLogger(container.Tracer(), container.Logger()))
 	app.Use(middlewares.BearerAuth(container.Logger(), container.Tracer(), container.FirebaseAuthClient()))
 	app.Use(middlewares.APIKeyAuth(container.Logger(), container.Tracer(), container.UserRepository()))
+
+	if rateLimitEnabled {
+		app.Hooks().OnPreShutdown(func() error {
+			container.logger.Info("rate limit shutdown waiting for HTTP requests to drain")
+			return nil
+		})
+		app.Hooks().OnPostShutdown(func(err error) error {
+			if err != nil {
+				container.logger.Error(stacktrace.Propagatef(err, "HTTP shutdown did not finish draining requests"))
+			}
+			container.Close()
+			return nil
+		})
+	}
 
 	container.app = app
 	return app
@@ -209,7 +267,17 @@ func (container *Container) PhoneAPIKeyMiddleware() fiber.Handler {
 // AuthenticatedMiddleware creates a new instance of middlewares.Authenticated
 func (container *Container) AuthenticatedMiddleware() fiber.Handler {
 	container.logger.Debug("creating middlewares.Authenticated")
-	return middlewares.Authenticated(container.Tracer())
+	var limiter fiber.Handler
+	if os.Getenv("RATE_LIMIT_ENABLED") == "true" {
+		if container.rateLimitMiddleware == nil {
+			container.rateLimitMiddleware = middlewares.RateLimit(
+				container.Tracer(), container.Logger(), container.RateLimitService(),
+				container.UserRepository(), []string{"/v1/events"},
+			)
+		}
+		limiter = container.rateLimitMiddleware
+	}
+	return middlewares.Authenticated(container.Tracer(), limiter)
 }
 
 // Logger creates a new instance of telemetry.Logger
@@ -231,12 +299,6 @@ func (container *Container) GormLogger() gormLogger.Interface {
 }
 
 func (container *Container) connect(dsn string, config *gorm.Config) (db *gorm.DB, err error) {
-	if strings.HasPrefix(dsn, "libsql://") {
-		return gorm.Open(sqlite.New(sqlite.Config{
-			DriverName: "libsql",
-			DSN:        dsn,
-		}), config)
-	}
 	return gorm.Open(postgres.Open(dsn), config)
 }
 
@@ -259,30 +321,43 @@ func (container *Container) DedicatedDB() (db *gorm.DB) {
 		container.logger.Fatal(err)
 	}
 
-	sqlDB, err := db.DB()
-	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot get sql.DB from GORM"))
+	if err = db.Use(tracing.NewPlugin()); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 
-	sqlDB.SetMaxOpenConns(1)
-	sqlDB.SetMaxIdleConns(0)
-	sqlDB.SetConnMaxLifetime(10 * time.Second)
-
-	if err = db.Use(tracing.NewPlugin()); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot use GORM tracing plugin"))
+	container.dedicatedDB = db
+	if os.Getenv("DATABASE_MIGRATION_SKIP") != "" {
+		container.logger.Debug(fmt.Sprintf("skipping migrations for [%T]", db))
+		return container.dedicatedDB
 	}
 
 	container.logger.Debug(fmt.Sprintf("Running migrations for dedicated [%T]", db))
 	if err = db.AutoMigrate(&entities.Heartbeat{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Heartbeat{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Heartbeat{}))
 	}
 
 	if err = db.AutoMigrate(&entities.HeartbeatMonitor{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.HeartbeatMonitor{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.HeartbeatMonitor{}))
 	}
 
-	container.dedicatedDB = db
 	return container.dedicatedDB
+}
+
+// MongoDB creates a *mongo.Database connection to MongoDB Atlas
+func (container *Container) MongoDB() *mongoDriver.Database {
+	if container.mongoDB != nil {
+		return container.mongoDB
+	}
+
+	container.logger.Debug("creating MongoDB *mongo.Database connection")
+
+	db, err := repositories.NewMongoDB(os.Getenv("MONGODB_URI"))
+	if err != nil {
+		container.logger.Fatal(err)
+	}
+
+	container.mongoDB = db
+	return container.mongoDB
 }
 
 // DBWithoutMigration creates an instance of gorm.DB if it has not been created already
@@ -293,9 +368,9 @@ func (container *Container) DBWithoutMigration() (db *gorm.DB) {
 
 	container.logger.Debug(fmt.Sprintf("creating %T", db))
 
-	config := &gorm.Config{TranslateError: true}
-	if isLocal() {
-		config.Logger = container.GormLogger()
+	config := &gorm.Config{
+		TranslateError: true,
+		Logger:         container.GormLogger(),
 	}
 
 	db, err := gorm.Open(postgres.Open(os.Getenv("DATABASE_URL")), config)
@@ -305,7 +380,7 @@ func (container *Container) DBWithoutMigration() (db *gorm.DB) {
 	container.db = db
 
 	if err = db.Use(tracing.NewPlugin()); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot use GORM tracing plugin"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 	return container.db
 }
@@ -318,9 +393,9 @@ func (container *Container) DB() (db *gorm.DB) {
 
 	container.logger.Debug(fmt.Sprintf("creating %T", db))
 
-	config := &gorm.Config{TranslateError: true}
-	if isLocal() {
-		config.Logger = container.GormLogger()
+	config := &gorm.Config{
+		TranslateError: true,
+		Logger:         container.GormLogger(),
 	}
 
 	db, err := gorm.Open(postgres.Open(os.Getenv("DATABASE_URL")), config)
@@ -330,7 +405,7 @@ func (container *Container) DB() (db *gorm.DB) {
 	container.db = db
 
 	if err = db.Use(tracing.NewPlugin()); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot use GORM tracing plugin"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot use GORM tracing plugin"))
 	}
 
 	if os.Getenv("DATABASE_MIGRATION_SKIP") != "" {
@@ -350,43 +425,51 @@ ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (
 	}
 
 	if err = db.AutoMigrate(&entities.Message{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Message{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Message{}))
 	}
 
 	if err = db.AutoMigrate(&entities.MessageThread{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.MessageThread{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.MessageThread{}))
 	}
 
 	if err = db.AutoMigrate(&entities.User{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.User{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.User{}))
+	}
+
+	if err = db.AutoMigrate(&entities.MessageSendSchedule{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.MessageSendSchedule{}))
 	}
 
 	if err = db.AutoMigrate(&entities.Phone{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Phone{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Phone{}))
 	}
 
 	if err = db.AutoMigrate(&entities.PhoneNotification{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.PhoneNotification{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.PhoneNotification{}))
 	}
 
 	if err = db.AutoMigrate(&entities.BillingUsage{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.BillingUsage{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.BillingUsage{}))
 	}
 
 	if err = db.AutoMigrate(&entities.Webhook{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Webhook{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Webhook{}))
 	}
 
 	if err = db.AutoMigrate(&entities.Discord{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Discord{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Discord{}))
 	}
 
 	if err = db.AutoMigrate(&entities.Integration3CX{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.Integration3CX{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Integration3CX{}))
 	}
 
 	if err = db.AutoMigrate(&entities.PhoneAPIKey{}); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot migrate %T", &entities.PhoneAPIKey{})))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.PhoneAPIKey{}))
+	}
+
+	if err = db.AutoMigrate(&entities.Contact{}); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot migrate %T", &entities.Contact{}))
 	}
 
 	return container.db
@@ -395,45 +478,90 @@ ALTER TABLE discords ADD CONSTRAINT IF NOT EXISTS uni_discords_server_id CHECK (
 // FirebaseApp creates a new instance of firebase.App
 func (container *Container) FirebaseApp() (app *firebase.App) {
 	container.logger.Debug(fmt.Sprintf("creating %T", app))
+
 	app, err := firebase.NewApp(context.Background(), nil, option.WithCredentialsJSON(container.FirebaseCredentials()))
 	if err != nil {
-		msg := "cannot initialize firebase application"
-		container.logger.Fatal(stacktrace.Propagate(err, msg))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot initialize firebase application"))
 	}
 	return app
 }
 
-// InMemoryCache creates a new instance of the in memory cache.Cache
+// InMemoryCache returns the shared in-memory cache.Cache, creating it on the first call.
 func (container *Container) InMemoryCache() cache.Cache {
+	if container.inMemoryCache != nil {
+		return container.inMemoryCache
+	}
 	container.logger.Debug("creating an in memory cache")
 	c := ttlCache.New(time.Hour, time.Hour*2)
-	return cache.NewMemoryCache(container.Tracer(), c)
+	container.inMemoryCache = cache.NewMemoryCache(container.Tracer(), c)
+	return container.inMemoryCache
 }
 
 // Cache creates a new instance of cache.Cache
 func (container *Container) Cache() cache.Cache {
 	container.logger.Debug("creating cache.Cache")
+	return cache.NewRedisCache(container.Tracer(), container.RedisClient())
+}
+
+// RedisClient creates or returns the shared *redis.Client
+func (container *Container) RedisClient() *redis.Client {
+	if container.redisClient != nil {
+		return container.redisClient
+	}
+
+	container.logger.Debug("creating *redis.Client")
 	opt, err := redis.ParseURL(os.Getenv("REDIS_URL"))
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, fmt.Sprintf("cannot parse redis url [%s]", os.Getenv("REDIS_URL"))))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot parse redis url [%s]", os.Getenv("REDIS_URL")))
 	}
-	opt.TLSConfig = &tls.Config{
-		MinVersion: tls.VersionTLS12,
+	if strings.HasPrefix(os.Getenv("REDIS_URL"), "rediss://") {
+		opt.TLSConfig = &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
 	}
 
-	redisClient := redis.NewClient(opt)
+	container.redisClient = redis.NewClient(opt)
 
 	// Enable tracing instrumentation.
-	if err = redisotel.InstrumentTracing(redisClient); err != nil {
-		container.logger.Error(stacktrace.Propagate(err, "cannot instrument redis tracing"))
+	if err = redisotel.InstrumentTracing(container.redisClient); err != nil {
+		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument redis tracing"))
 	}
 
 	// Enable metrics instrumentation.
-	if err = redisotel.InstrumentMetrics(redisClient); err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot instrument redis metrics"))
+	if err = redisotel.InstrumentMetrics(container.redisClient); err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot instrument redis metrics"))
 	}
 
-	return cache.NewRedisCache(container.Tracer(), redisClient)
+	return container.redisClient
+}
+
+// RateLimitService creates or returns the shared *services.RateLimitService
+func (container *Container) RateLimitService() *services.RateLimitService {
+	if container.rateLimitService != nil {
+		return container.rateLimitService
+	}
+
+	container.logger.Debug("creating services.RateLimitService")
+	options := *container.RedisClient().Options()
+	options.ContextTimeoutEnabled = true
+	options.DialTimeout = time.Second
+	options.ReadTimeout = time.Second
+	options.WriteTimeout = time.Second
+	options.PoolTimeout = time.Second
+	options.MaxRetries = -1
+	container.rateLimitRedisClient = redis.NewClient(&options)
+	if err := redisotel.InstrumentTracing(container.rateLimitRedisClient); err != nil {
+		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument rate limit Redis tracing"))
+	}
+	if err := redisotel.InstrumentMetrics(container.rateLimitRedisClient); err != nil {
+		container.logger.Error(stacktrace.Propagatef(err, "cannot instrument rate limit Redis metrics"))
+	}
+	container.rateLimitService = services.NewRateLimitService(
+		container.Tracer(),
+		container.Logger(),
+		container.rateLimitRedisClient,
+	)
+	return container.rateLimitService
 }
 
 // FirebaseAuthClient creates a new instance of auth.Client
@@ -441,8 +569,7 @@ func (container *Container) FirebaseAuthClient() (client *auth.Client) {
 	container.logger.Debug(fmt.Sprintf("creating %T", client))
 	authClient, err := container.FirebaseApp().Auth(context.Background())
 	if err != nil {
-		msg := "cannot initialize firebase auth client"
-		container.logger.Fatal(stacktrace.Propagate(err, msg))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot initialize firebase auth client"))
 	}
 	return authClient
 }
@@ -453,7 +580,7 @@ func (container *Container) CloudTasksClient() (client *cloudtasks.Client) {
 
 	client, err := cloudtasks.NewClient(context.Background(), option.WithCredentialsJSON(container.FirebaseCredentials()))
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot initialize cloud tasks client"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot initialize cloud tasks client"))
 	}
 
 	return client
@@ -504,15 +631,44 @@ func (container *Container) CloudTaskEventsQueue() (queue services.PushQueue) {
 	)
 }
 
-// FirebaseMessagingClient creates a new instance of messaging.Client
-func (container *Container) FirebaseMessagingClient() (client *messaging.Client) {
-	container.logger.Debug(fmt.Sprintf("creating %T", client))
+// FCMClient creates the appropriate FCM client based on configuration.
+// When FCM_ENDPOINT is set, it returns an EmulatorFCMClient that sends
+// notifications directly to the phone emulator via HTTP.
+// Otherwise, it returns a FirebaseFCMClient that uses the real Firebase SDK.
+func (container *Container) FCMClient() services.FCMClient {
+	if fcmEndpoint := os.Getenv("FCM_ENDPOINT"); fcmEndpoint != "" {
+		container.logger.Info(fmt.Sprintf("using emulator FCM client with endpoint: %s", fcmEndpoint))
+		return services.NewEmulatorFCMClient(
+			container.HTTPClient("emulator_fcm"),
+			fcmEndpoint,
+			container.Logger(),
+		)
+	}
+
+	container.logger.Debug("creating FirebaseFCMClient")
 	messagingClient, err := container.FirebaseApp().Messaging(context.Background())
 	if err != nil {
-		msg := "cannot initialize firebase messaging client"
-		container.logger.Fatal(stacktrace.Propagate(err, msg))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot initialize firebase messaging client"))
 	}
-	return messagingClient
+	return services.NewFirebaseFCMClient(messagingClient)
+}
+
+// NotificationHTTPClient creates the OpenTelemetry-instrumented client for phone notification adapters.
+func (container *Container) NotificationHTTPClient() *http.Client {
+	return &http.Client{
+		Transport: container.HTTPRoundTripperWithoutRetry("phone_notification_http"),
+	}
+}
+
+// PhoneNotificationClients creates notification clients keyed by phone transport.
+func (container *Container) PhoneNotificationClients() map[entities.NotificationTransport]services.FCMClient {
+	return map[entities.NotificationTransport]services.FCMClient{
+		entities.NotificationTransportFCM: container.FCMClient(),
+		entities.NotificationTransportHTTP: services.NewHTTPNotificationSender(
+			container.Logger(),
+			container.NotificationHTTPClient(),
+		),
+	}
 }
 
 // FirebaseCredentials returns firebase credentials as bytes.
@@ -538,7 +694,6 @@ func (container *Container) MessageHandlerValidator() (validator *validators.Mes
 		container.Tracer(),
 		container.PhoneService(),
 		container.TurnstileTokenValidator(),
-		container.Cache(),
 	)
 }
 
@@ -561,7 +716,6 @@ func (container *Container) BulkMessageHandlerValidator() (validator *validators
 		container.Tracer(),
 		container.PhoneService(),
 		container.UserService(),
-		container.Cache(),
 	)
 }
 
@@ -656,12 +810,34 @@ func (container *Container) MessageThreadHandlerValidator() (validator *validato
 	)
 }
 
+// ContactHandlerValidator creates a new instance of validators.ContactHandlerValidator
+func (container *Container) ContactHandlerValidator() (validator *validators.ContactHandlerValidator) {
+	container.logger.Debug(fmt.Sprintf("creating %T", validator))
+	return validators.NewContactHandlerValidator(
+		container.Logger(),
+		container.Tracer(),
+	)
+}
+
+// ContactHandler creates a new instance of handlers.ContactHandler
+func (container *Container) ContactHandler() (h *handlers.ContactHandler) {
+	container.logger.Debug(fmt.Sprintf("creating %T", h))
+	return handlers.NewContactHandler(
+		container.Logger(),
+		container.Tracer(),
+		container.ContactHandlerValidator(),
+		container.ContactService(),
+		container.EntitlementService(),
+	)
+}
+
 // PhoneHandlerValidator creates a new instance of validators.PhoneHandlerValidator
 func (container *Container) PhoneHandlerValidator() (validator *validators.PhoneHandlerValidator) {
 	container.logger.Debug(fmt.Sprintf("creating %T", validator))
 	return validators.NewPhoneHandlerValidator(
 		container.Logger(),
 		container.Tracer(),
+		container.MessageSendScheduleService(),
 	)
 }
 
@@ -703,7 +879,7 @@ func (container *Container) Float64Histogram(name, unit, description string) ote
 	)
 	histogram, err := meter.Float64Histogram(name, otelMetric.WithUnit(unit), otelMetric.WithDescription(description))
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot create float64 histogram"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create float64 histogram"))
 	}
 	return histogram
 }
@@ -750,6 +926,48 @@ func (container *Container) PhoneRepository() (repository repositories.PhoneRepo
 	)
 }
 
+// MessageSendScheduleRepository creates a new instance of repositories.MessageSendScheduleRepository
+func (container *Container) MessageSendScheduleRepository() repositories.MessageSendScheduleRepository {
+	container.logger.Debug("creating GORM repositories.MessageSendScheduleRepository")
+	return repositories.NewGormMessageSendScheduleRepository(
+		container.Logger(),
+		container.Tracer(),
+		container.DB(),
+	)
+}
+
+// MessageSendScheduleService creates a new instance of services.MessageSendScheduleService
+func (container *Container) MessageSendScheduleService() *services.MessageSendScheduleService {
+	container.logger.Debug("creating services.MessageSendScheduleService")
+	return services.NewMessageSendScheduleService(
+		container.Logger(),
+		container.Tracer(),
+		container.MessageSendScheduleRepository(),
+		container.EventDispatcher(),
+	)
+}
+
+// MessageSendScheduleHandlerValidator creates a new instance of validators.MessageSendScheduleHandlerValidator
+func (container *Container) MessageSendScheduleHandlerValidator() *validators.MessageSendScheduleHandlerValidator {
+	container.logger.Debug("creating validators.MessageSendScheduleHandlerValidator")
+	return validators.NewMessageSendScheduleHandlerValidator(
+		container.Logger(),
+		container.Tracer(),
+	)
+}
+
+// MessageSendScheduleHandler creates a new instance of handlers.MessageSendScheduleHandler
+func (container *Container) MessageSendScheduleHandler() *handlers.MessageSendScheduleHandler {
+	container.logger.Debug("creating handlers.MessageSendScheduleHandler")
+	return handlers.NewMessageSendScheduleHandler(
+		container.Logger(),
+		container.Tracer(),
+		container.MessageSendScheduleHandlerValidator(),
+		container.MessageSendScheduleService(),
+		container.EntitlementService(),
+	)
+}
+
 // BillingUsageRepository creates a new instance of repositories.BillingUsageRepository
 func (container *Container) BillingUsageRepository() (repository repositories.BillingUsageRepository) {
 	container.logger.Debug("creating GORM repositories.BillingUsageRepository")
@@ -757,6 +975,17 @@ func (container *Container) BillingUsageRepository() (repository repositories.Bi
 		container.Logger(),
 		container.Tracer(),
 		container.DB(),
+	)
+}
+
+// EntitlementService creates a new instance of services.EntitlementService
+func (container *Container) EntitlementService() *services.EntitlementService {
+	container.logger.Debug("creating services.EntitlementService")
+	return services.NewEntitlementService(
+		container.Logger(),
+		container.Tracer(),
+		os.Getenv("ENTITLEMENT_ENABLED") == "true",
+		container.UserRepository(),
 	)
 }
 
@@ -800,14 +1029,44 @@ func (container *Container) MessageThreadRepository() (repository repositories.M
 	)
 }
 
+// ContactRepository creates a new instance of repositories.ContactRepository
+func (container *Container) ContactRepository() (repository repositories.ContactRepository) {
+	switch os.Getenv("CONTACT_DB_BACKEND") {
+	case "mongodb":
+		container.logger.Debug("creating MongoDB repositories.ContactRepository")
+		return repositories.NewMongoContactRepository(
+			container.Logger(),
+			container.Tracer(),
+			container.MongoDB(),
+		)
+	default:
+		container.logger.Debug("creating GORM repositories.ContactRepository")
+		return repositories.NewGormContactRepository(
+			container.Logger(),
+			container.Tracer(),
+			container.DB(),
+		)
+	}
+}
+
 // HeartbeatMonitorRepository creates a new instance of repositories.HeartbeatMonitorRepository
 func (container *Container) HeartbeatMonitorRepository() (repository repositories.HeartbeatMonitorRepository) {
-	container.logger.Debug("creating GORM repositories.HeartbeatMonitorRepository")
-	return repositories.NewGormHeartbeatMonitorRepository(
-		container.Logger(),
-		container.Tracer(),
-		container.DedicatedDB(),
-	)
+	switch os.Getenv("HEARTBEAT_DB_BACKEND") {
+	case "mongodb":
+		container.logger.Debug("creating MongoDB repositories.HeartbeatMonitorRepository")
+		return repositories.NewMongoHeartbeatMonitorRepository(
+			container.Logger(),
+			container.Tracer(),
+			container.MongoDB(),
+		)
+	default:
+		container.logger.Debug("creating GORM repositories.HeartbeatMonitorRepository")
+		return repositories.NewGormHeartbeatMonitorRepository(
+			container.Logger(),
+			container.Tracer(),
+			container.DedicatedDB(),
+		)
+	}
 }
 
 // HeartbeatService creates a new instance of services.HeartbeatService
@@ -890,7 +1149,6 @@ func (container *Container) HTTPRoundTripper(name string) http.RoundTripper {
 		otelroundtripper.WithName(name),
 		otelroundtripper.WithParent(container.RetryHTTPRoundTripper()),
 		otelroundtripper.WithMeter(otel.GetMeterProvider().Meter(container.projectID)),
-		otelroundtripper.WithAttributes(container.OtelResources(container.version, container.projectID).Attributes()...),
 	)
 }
 
@@ -900,7 +1158,6 @@ func (container *Container) HTTPRoundTripperWithoutRetry(name string) http.Round
 	return otelroundtripper.New(
 		otelroundtripper.WithName(name),
 		otelroundtripper.WithMeter(otel.GetMeterProvider().Meter(container.projectID)),
-		otelroundtripper.WithAttributes(container.OtelResources(container.version, container.projectID).Attributes()...),
 	)
 }
 
@@ -910,7 +1167,7 @@ func (container *Container) OtelResources(version string, namespace string) *res
 		semconv.SchemaURL,
 		semconv.ServiceNameKey.String(namespace),
 		semconv.ServiceVersionKey.String(version),
-		semconv.ServiceInstanceIDKey.String(hostName()),
+		semconv.ServiceInstanceIDKey.String(instanceID()),
 		semconv.DeploymentEnvironmentKey.String(os.Getenv("ENV")),
 	)
 }
@@ -1005,8 +1262,25 @@ func (container *Container) MessageThreadService() (service *services.MessageThr
 		container.Logger(),
 		container.Tracer(),
 		container.MessageThreadRepository(),
+		container.PhoneRepository(),
 		container.EventDispatcher(),
+		container.ContactService(),
 	)
+}
+
+// ContactService creates a new instance of services.ContactService
+func (container *Container) ContactService() (service *services.ContactService) {
+	if container.contactService != nil {
+		return container.contactService
+	}
+	container.logger.Debug(fmt.Sprintf("creating %T", service))
+	container.contactService = services.NewContactService(
+		container.Logger(),
+		container.Tracer(),
+		container.ContactRepository(),
+		container.ContactRistrettoCache(),
+	)
+	return container.contactService
 }
 
 // EmailNotificationService creates a new instance of services.EmailNotificationService
@@ -1094,6 +1368,20 @@ func (container *Container) RegisterMessageListeners() {
 	}
 }
 
+// RegisterMessageSendScheduleListeners registers event listeners for listeners.MessageSendScheduleListener
+func (container *Container) RegisterMessageSendScheduleListeners() {
+	container.logger.Debug(fmt.Sprintf("registering listeners for %T", listeners.MessageSendScheduleListener{}))
+	_, routes := listeners.NewMessageSendScheduleListener(
+		container.Logger(),
+		container.Tracer(),
+		container.MessageSendScheduleService(),
+	)
+
+	for event, handler := range routes {
+		container.EventDispatcher().Subscribe(event, handler)
+	}
+}
+
 // LemonsqueezyService creates a new instance of services.LemonsqueezyService
 func (container *Container) LemonsqueezyService() (service *services.LemonsqueezyService) {
 	container.logger.Debug(fmt.Sprintf("creating %T", service))
@@ -1138,6 +1426,7 @@ func (container *Container) PhoneAPIKeyHandler() (handler *handlers.PhoneAPIKeyH
 		container.Tracer(),
 		container.PhoneAPIKeyHandlerValidator(),
 		container.PhoneAPIKeyService(),
+		container.EntitlementService(),
 	)
 }
 
@@ -1211,6 +1500,7 @@ func (container *Container) DiscordClient() (client *discord.Client) {
 func (container *Container) PlunkClient() (client *plunk.Client) {
 	container.logger.Debug(fmt.Sprintf("creating %T", client))
 	return plunk.New(
+		plunk.WithBaseURL(os.Getenv("PLUNK_BASE_URL")),
 		plunk.WithHTTPClient(container.HTTPClient("plunk")),
 		plunk.WithSecretKey(os.Getenv("PLUNK_SECRET_KEY")),
 		plunk.WithPublicKey(os.Getenv("PLUNK_PUBLIC_KEY")),
@@ -1248,6 +1538,20 @@ func (container *Container) RegisterMessageThreadListeners() {
 		container.Logger(),
 		container.Tracer(),
 		container.MessageThreadService(),
+	)
+
+	for event, handler := range routes {
+		container.EventDispatcher().Subscribe(event, handler)
+	}
+}
+
+// RegisterContactListeners registers event listeners for listeners.ContactListener.
+func (container *Container) RegisterContactListeners() {
+	container.logger.Debug(fmt.Sprintf("registering listeners for %T", listeners.ContactListener{}))
+	_, routes := listeners.NewContactListener(
+		container.Logger(),
+		container.Tracer(),
+		container.ContactService(),
 	)
 
 	for event, handler := range routes {
@@ -1387,12 +1691,26 @@ func (container *Container) RegisterPhoneAPIKeyListeners() {
 	}
 }
 
+// RegisterPhoneListeners registers event listeners for listeners.PhoneListener
+func (container *Container) RegisterPhoneListeners() {
+	container.logger.Debug(fmt.Sprintf("registering listeners for %T", listeners.PhoneListener{}))
+	_, routes := listeners.NewPhoneListener(
+		container.Logger(),
+		container.Tracer(),
+		container.PhoneService(),
+	)
+
+	for event, handler := range routes {
+		container.EventDispatcher().Subscribe(event, handler)
+	}
+}
+
 // RegisterWebsocketListeners registers event listeners for listeners.WebsocketListener
 func (container *Container) RegisterWebsocketListeners() {
 	container.logger.Debug(fmt.Sprintf("registering listeners for %T", listeners.WebsocketListener{}))
 
 	if os.Getenv("PUSHER_SECRET") == "" {
-		container.logger.Warn(stacktrace.NewError("skipping websocket listeners because the PUSHER_SECRET env variable is not set"))
+		container.logger.Warn(stacktrace.NewErrorf("skipping websocket listeners because the PUSHER_SECRET env variable is not set"))
 		return
 	}
 
@@ -1430,7 +1748,61 @@ func (container *Container) MessageService() (service *services.MessageService) 
 		container.MessageRepository(),
 		container.EventDispatcher(),
 		container.PhoneService(),
+		container.AttachmentRepository(),
+		container.APIBaseURL(),
 	)
+}
+
+// AttachmentRepository creates a cached AttachmentRepository based on configuration
+func (container *Container) AttachmentRepository() repositories.AttachmentRepository {
+	if container.attachmentRepository != nil {
+		return container.attachmentRepository
+	}
+
+	bucket := os.Getenv("GCS_BUCKET_NAME")
+	if bucket != "" {
+		container.logger.Debug("creating GoogleCloudStorageAttachmentRepository")
+		client, err := storage.NewClient(context.Background(), option.WithAuthCredentialsJSON(option.ServiceAccount, container.FirebaseCredentials()))
+		if err != nil {
+			container.logger.Fatal(stacktrace.Propagatef(err, "cannot create GCS client"))
+		}
+		container.attachmentRepository = repositories.NewGoogleCloudStorageAttachmentRepository(
+			container.Logger(),
+			container.Tracer(),
+			client,
+			bucket,
+		)
+	} else {
+		container.logger.Debug("creating MemoryAttachmentRepository (GCS_BUCKET_NAME not set)")
+		container.attachmentRepository = repositories.NewMemoryAttachmentRepository(
+			container.Logger(),
+			container.Tracer(),
+		)
+	}
+
+	return container.attachmentRepository
+}
+
+// APIBaseURL returns the API base URL derived from EVENTS_QUEUE_ENDPOINT
+func (container *Container) APIBaseURL() string {
+	endpoint := os.Getenv("EVENTS_QUEUE_ENDPOINT")
+	return strings.TrimSuffix(endpoint, "/v1/events")
+}
+
+// AttachmentHandler creates a new AttachmentHandler
+func (container *Container) AttachmentHandler() (handler *handlers.AttachmentHandler) {
+	container.logger.Debug(fmt.Sprintf("creating %T", handler))
+	return handlers.NewAttachmentHandler(
+		container.Logger(),
+		container.Tracer(),
+		container.AttachmentRepository(),
+	)
+}
+
+// RegisterAttachmentRoutes registers routes for the /attachments prefix
+func (container *Container) RegisterAttachmentRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.AttachmentHandler{}))
+	container.AttachmentHandler().RegisterRoutes(container.App())
 }
 
 // PhoneAPIKeyService creates a new instance of services.PhoneAPIKeyService
@@ -1450,9 +1822,10 @@ func (container *Container) NotificationService() (service *services.PhoneNotifi
 	return services.NewNotificationService(
 		container.Logger(),
 		container.Tracer(),
-		container.FirebaseMessagingClient(),
+		container.PhoneNotificationClients(),
 		container.PhoneRepository(),
 		container.PhoneNotificationRepository(),
+		container.MessageSendScheduleRepository(),
 		container.EventDispatcher(),
 	)
 }
@@ -1474,6 +1847,12 @@ func (container *Container) RegisterBulkMessageRoutes() {
 func (container *Container) RegisterMessageThreadRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.MessageThreadHandler{}))
 	container.MessageThreadHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
+}
+
+// RegisterContactRoutes registers routes for the /contacts prefix
+func (container *Container) RegisterContactRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.ContactHandler{}))
+	container.ContactHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
 }
 
 // RegisterHeartbeatRoutes registers routes for the /heartbeats prefix
@@ -1508,6 +1887,12 @@ func (container *Container) RegisterUserRoutes() {
 	container.UserHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
 }
 
+// RegisterMessageSendScheduleRoutes registers routes for the /send-schedules prefix
+func (container *Container) RegisterMessageSendScheduleRoutes() {
+	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.MessageSendScheduleHandler{}))
+	container.MessageSendScheduleHandler().RegisterRoutes(container.App(), container.AuthenticatedMiddleware())
+}
+
 // RegisterEventRoutes registers routes for the /events prefix
 func (container *Container) RegisterEventRoutes() {
 	container.logger.Debug(fmt.Sprintf("registering %T routes", &handlers.EventsHandler{}))
@@ -1532,12 +1917,22 @@ func (container *Container) RegisterSwaggerRoutes() {
 
 // HeartbeatRepository registers a new instance of repositories.HeartbeatRepository
 func (container *Container) HeartbeatRepository() repositories.HeartbeatRepository {
-	container.logger.Debug("creating GORM repositories.HeartbeatRepository")
-	return repositories.NewGormHeartbeatRepository(
-		container.Logger(),
-		container.Tracer(),
-		container.DedicatedDB(),
-	)
+	switch os.Getenv("HEARTBEAT_DB_BACKEND") {
+	case "mongodb":
+		container.logger.Debug("creating MongoDB repositories.HeartbeatRepository")
+		return repositories.NewMongoHeartbeatRepository(
+			container.Logger(),
+			container.Tracer(),
+			container.MongoDB(),
+		)
+	default:
+		container.logger.Debug("creating GORM repositories.HeartbeatRepository")
+		return repositories.NewGormHeartbeatRepository(
+			container.Logger(),
+			container.Tracer(),
+			container.DedicatedDB(),
+		)
+	}
 }
 
 // UserRepository registers a new instance of repositories.UserRepository
@@ -1552,36 +1947,62 @@ func (container *Container) UserRepository() repositories.UserRepository {
 }
 
 // PhoneRistrettoCache creates an in-memory *ristretto.Cache[string, *entities.Phone]
-func (container *Container) PhoneRistrettoCache() (cache *ristretto.Cache[string, *entities.Phone]) {
-	container.logger.Debug(fmt.Sprintf("creating %T", cache))
+func (container *Container) PhoneRistrettoCache() *ristretto.Cache[string, *entities.Phone] {
+	if container.phoneRistrettoCache != nil {
+		return container.phoneRistrettoCache
+	}
+	container.logger.Debug(fmt.Sprintf("creating %T", container.phoneRistrettoCache))
 	ristrettoCache, err := ristretto.NewCache[string, *entities.Phone](&ristretto.Config[string, *entities.Phone]{
 		MaxCost:     5000,
 		NumCounters: 5000 * 10,
 		BufferItems: 64,
 	})
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot create user ristretto cache"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create phone ristretto cache"))
 	}
-	return ristrettoCache
+	container.phoneRistrettoCache = ristrettoCache
+	return container.phoneRistrettoCache
+}
+
+// ContactRistrettoCache creates an in-memory cache keyed by user and phone number.
+func (container *Container) ContactRistrettoCache() *ristretto.Cache[string, services.ContactCacheEntry] {
+	if container.contactRistrettoCache != nil {
+		return container.contactRistrettoCache
+	}
+	container.logger.Debug(fmt.Sprintf("creating %T", container.contactRistrettoCache))
+	ristrettoCache, err := ristretto.NewCache[string, services.ContactCacheEntry](&ristretto.Config[string, services.ContactCacheEntry]{
+		MaxCost:     5000,
+		NumCounters: 5000 * 10,
+		BufferItems: 64,
+	})
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create contact ristretto cache"))
+	}
+	container.contactRistrettoCache = ristrettoCache
+	return container.contactRistrettoCache
 }
 
 // UserRistrettoCache creates an in-memory *ristretto.Cache[string, entities.AuthContext]
-func (container *Container) UserRistrettoCache() (cache *ristretto.Cache[string, entities.AuthContext]) {
-	container.logger.Debug(fmt.Sprintf("creating %T", cache))
+func (container *Container) UserRistrettoCache() *ristretto.Cache[string, entities.AuthContext] {
+	if container.userRistrettoCache != nil {
+		return container.userRistrettoCache
+	}
+	container.logger.Debug(fmt.Sprintf("creating %T", container.userRistrettoCache))
 	ristrettoCache, err := ristretto.NewCache[string, entities.AuthContext](&ristretto.Config[string, entities.AuthContext]{
 		MaxCost:     5000,
 		NumCounters: 5000 * 10,
 		BufferItems: 64,
 	})
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot create user ristretto cache"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create user ristretto cache"))
 	}
+	container.userRistrettoCache = ristrettoCache
 	return ristrettoCache
 }
 
 // InitializeTraceProvider initializes the open telemetry trace provider
 func (container *Container) InitializeTraceProvider() func() {
-	return container.initializeUptraceProvider(container.version, container.projectID)
+	return container.initializeAxiomTraceProvider(container.version, container.projectID)
 }
 
 func (container *Container) initializeGoogleTraceProvider(version string, namespace string) func() {
@@ -1589,11 +2010,11 @@ func (container *Container) initializeGoogleTraceProvider(version string, namesp
 
 	traceExporter, err := cloudtrace.New(cloudtrace.WithProjectID(os.Getenv("GCP_PROJECT_ID")))
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot create cloud trace traceExporter"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create cloud trace traceExporter"))
 	}
 
 	tp := trace.NewTracerProvider(
-		trace.WithBatcher(traceExporter),
+		trace.WithSpanProcessor(telemetry.NewSamplingSpanProcessor(traceExporter)),
 		trace.WithSampler(trace.AlwaysSample()),
 		trace.WithResource(container.OtelResources(version, namespace)),
 	)
@@ -1601,21 +2022,82 @@ func (container *Container) initializeGoogleTraceProvider(version string, namesp
 
 	metricExporter, err := mexporter.New(mexporter.WithProjectID(os.Getenv("GCP_PROJECT_ID")))
 	if err != nil {
-		container.logger.Fatal(stacktrace.Propagate(err, "cannot create cloud metric traceExporter"))
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create cloud metric traceExporter"))
 	}
 
 	meterProvider := metric.NewMeterProvider(
 		metric.WithReader(metric.NewPeriodicReader(metricExporter)),
+		metric.WithExemplarFilter(telemetry.SampledTraceExemplarFilter),
 		metric.WithResource(container.OtelResources(version, namespace)),
 	)
 	otel.SetMeterProvider(meterProvider)
 
 	return func() {
 		if err = metricExporter.Shutdown(context.Background()); err != nil {
-			container.logger.Error(stacktrace.Propagate(err, "cannot shutdown cloud metric metric exporter"))
+			container.logger.Error(stacktrace.Propagatef(err, "cannot shutdown cloud metric metric exporter"))
 		}
 		if err = traceExporter.Shutdown(context.Background()); err != nil {
-			container.logger.Error(stacktrace.Propagate(err, "cannot shutdown cloud trace trace exporter"))
+			container.logger.Error(stacktrace.Propagatef(err, "cannot shutdown cloud trace trace exporter"))
+		}
+	}
+}
+
+func (container *Container) initializeAxiomTraceProvider(version string, namespace string) func() {
+	container.logger.Debug("initializing axiom trace provider")
+
+	traceHeaders := map[string]string{
+		"Authorization":   "Bearer " + os.Getenv("AXIOM_TOKEN"),
+		"X-Axiom-Dataset": os.Getenv("AXIOM_DATASET_EVENTS"),
+	}
+
+	traceExporter, err := otlptracehttp.New(
+		context.Background(),
+		otlptracehttp.WithEndpoint("us-east-1.aws.edge.axiom.co"),
+		otlptracehttp.WithHeaders(traceHeaders),
+	)
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create axiom OTLP trace exporter"))
+	}
+
+	tp := trace.NewTracerProvider(
+		trace.WithSpanProcessor(telemetry.NewSamplingSpanProcessor(traceExporter)),
+		trace.WithSampler(trace.AlwaysSample()),
+		trace.WithResource(container.OtelResources(version, namespace)),
+	)
+	otel.SetTracerProvider(tp)
+
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
+		propagation.TraceContext{},
+		propagation.Baggage{},
+	))
+
+	metricHeaders := map[string]string{
+		"Authorization":   "Bearer " + os.Getenv("AXIOM_TOKEN"),
+		"X-Axiom-Dataset": os.Getenv("AXIOM_DATASET_METRICS"),
+	}
+
+	metricExporter, err := otlpmetrichttp.New(
+		context.Background(),
+		otlpmetrichttp.WithEndpoint("us-east-1.aws.edge.axiom.co"),
+		otlpmetrichttp.WithHeaders(metricHeaders),
+	)
+	if err != nil {
+		container.logger.Fatal(stacktrace.Propagatef(err, "cannot create axiom OTLP metric exporter"))
+	}
+
+	meterProvider := metric.NewMeterProvider(
+		metric.WithReader(metric.NewPeriodicReader(metricExporter)),
+		metric.WithExemplarFilter(telemetry.SampledTraceExemplarFilter),
+		metric.WithResource(container.OtelResources(version, namespace)),
+	)
+	otel.SetMeterProvider(meterProvider)
+
+	return func() {
+		if err := tp.Shutdown(context.Background()); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot shutdown axiom trace provider"))
+		}
+		if err := meterProvider.Shutdown(context.Background()); err != nil {
+			container.logger.Error(stacktrace.Propagatef(err, "cannot shutdown axiom meter provider"))
 		}
 	}
 }
@@ -1641,8 +2123,8 @@ func (container *Container) initializeUptraceProvider(version string, namespace 
 
 func logger(skipFrameCount int) telemetry.Logger {
 	fields := map[string]string{
-		"pid":      strconv.Itoa(os.Getpid()),
-		"hostname": hostName(),
+		string(semconv.ServiceInstanceIDKey):     instanceID(),
+		string(semconv.DeploymentEnvironmentKey): os.Getenv("ENV"),
 	}
 
 	return telemetry.NewZerologLogger(
@@ -1657,48 +2139,47 @@ func logDriver(skipFrameCount int) *zerodriver.Logger {
 	if isLocal() {
 		return consoleLogger(skipFrameCount)
 	}
-	return jsonLogger(skipFrameCount)
+	return axiomLogger(skipFrameCount)
 }
 
-func jsonLogger(skipFrameCount int) *zerodriver.Logger {
-	logLevel := zerolog.DebugLevel
-	zerolog.SetGlobalLevel(logLevel)
-
-	// See: https://cloud.google.com/logging/docs/reference/v2/rest/v2/LogEntry#LogSeverity
-	logLevelSeverity := map[zerolog.Level]string{
-		zerolog.TraceLevel: "DEFAULT",
-		zerolog.DebugLevel: "DEBUG",
-		zerolog.InfoLevel:  "INFO",
-		zerolog.WarnLevel:  "WARNING",
-		zerolog.ErrorLevel: "ERROR",
-		zerolog.PanicLevel: "CRITICAL",
-		zerolog.FatalLevel: "CRITICAL",
+func axiomLogger(skipFrameCount int) *zerodriver.Logger {
+	axiomWriter, err := axiomzerolog.New(
+		axiomzerolog.SetLevels([]zerolog.Level{zerolog.TraceLevel, zerolog.DebugLevel, zerolog.InfoLevel, zerolog.WarnLevel, zerolog.ErrorLevel, zerolog.PanicLevel, zerolog.FatalLevel, zerolog.NoLevel}),
+		axiomzerolog.SetDataset(os.Getenv("AXIOM_DATASET_EVENTS")),
+	)
+	if err != nil {
+		log.Fatal(stacktrace.Propagatef(err, "cannot create axiom zerolog writer"))
 	}
 
-	zerolog.LevelFieldName = "severity"
-	zerolog.LevelFieldMarshalFunc = func(l zerolog.Level) string {
-		return logLevelSeverity[l]
-	}
-	zerolog.TimestampFieldName = "time"
-	zerolog.TimeFieldFormat = time.RFC3339Nano
-
-	zl := zerolog.New(os.Stderr).With().Timestamp().CallerWithSkipFrameCount(skipFrameCount).Logger()
+	zl := zerolog.New(axiomWriter).With().Timestamp().CallerWithSkipFrameCount(skipFrameCount).Logger()
 	return &zerodriver.Logger{Logger: &zl}
 }
 
-func hostName() string {
+func instanceID() string {
 	h, err := os.Hostname()
 	if err != nil {
 		h = strconv.Itoa(os.Getpid())
 	}
+	if metadata.OnGCE() {
+		return getGCEInstanceID(h)
+	}
 	return h
+}
+
+func getGCEInstanceID(hostname string) string {
+	instanceID, err := metadata.InstanceIDWithContext(context.Background())
+	if err != nil {
+		return hostname
+	}
+	return instanceID
 }
 
 func consoleLogger(skipFrameCount int) *zerodriver.Logger {
 	l := zerolog.New(
 		zerolog.ConsoleWriter{
 			Out: os.Stderr,
-		}).With().Timestamp().CallerWithSkipFrameCount(skipFrameCount).Logger()
+		},
+	).With().Timestamp().CallerWithSkipFrameCount(skipFrameCount).Logger()
 	return &zerodriver.Logger{
 		Logger: &l,
 	}

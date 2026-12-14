@@ -8,7 +8,7 @@ import (
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
 	"gorm.io/gorm"
 )
 
@@ -36,12 +36,9 @@ func (repository *gormHeartbeatRepository) DeleteAllForUser(ctx context.Context,
 	ctx, span := repository.tracer.Start(ctx)
 	defer span.End()
 
-	err := executeWithRetry(func() error {
-		return repository.db.WithContext(ctx).Where("user_id = ?", userID).Delete(&entities.Heartbeat{}).Error
-	})
+	err := repository.db.WithContext(ctx).Where("user_id = ?", userID).Delete(&entities.Heartbeat{}).Error
 	if err != nil {
-		msg := fmt.Sprintf("cannot delete all [%T] for user with ID [%s]", &entities.Heartbeat{}, userID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete all [%T] for user with ID [%s]", &entities.Heartbeat{}, userID))
 	}
 
 	return nil
@@ -55,21 +52,17 @@ func (repository *gormHeartbeatRepository) Last(ctx context.Context, userID enti
 	defer cancel()
 
 	heartbeat := new(entities.Heartbeat)
-	err := executeWithRetry(func() error {
-		return repository.db.WithContext(ctx).
-			Where("user_id = ?", userID).
-			Where("owner = ?", owner).
-			Order("timestamp DESC").
-			First(&heartbeat).Error
-	})
+	err := repository.db.WithContext(ctx).
+		Where("user_id = ?", userID).
+		Where("owner = ?", owner).
+		Order("timestamp DESC").
+		First(&heartbeat).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		msg := fmt.Sprintf("heartbeat with userID [%s] and owner [%s] does not exist", userID, owner)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCode(err, ErrCodeNotFound, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.PropagateWithCodef(err, ErrCodeNotFound, "heartbeat with userID [%s] and owner [%s] does not exist", userID, owner))
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot load heartbeat with userID [%s] and owner [%s]", userID, owner)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load heartbeat with userID [%s] and owner [%s]", userID, owner))
 	}
 
 	return heartbeat, nil
@@ -90,12 +83,9 @@ func (repository *gormHeartbeatRepository) Index(ctx context.Context, userID ent
 	}
 
 	heartbeats := new([]entities.Heartbeat)
-	err := executeWithRetry(func() error {
-		return query.Order("timestamp DESC").Limit(params.Limit).Offset(params.Skip).Find(&heartbeats).Error
-	})
+	err := query.Order("timestamp DESC").Limit(params.Limit).Offset(params.Skip).Find(&heartbeats).Error
 	if err != nil {
-		msg := fmt.Sprintf("cannot fetch heartbeats with owner [%s] and params [%+#v]", owner, params)
-		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot fetch heartbeats with owner [%s] and params [%+#v]", owner, params))
 	}
 
 	return heartbeats, nil
@@ -109,9 +99,8 @@ func (repository *gormHeartbeatRepository) Store(ctx context.Context, heartbeat 
 	ctx, cancel := context.WithTimeout(ctx, dbOperationDuration)
 	defer cancel()
 
-	if err := executeWithRetry(func() error { return repository.db.WithContext(ctx).Create(heartbeat).Error }); err != nil {
-		msg := fmt.Sprintf("cannot save heartbeat with ID [%s]", heartbeat.ID)
-		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+	if err := repository.db.WithContext(ctx).Create(heartbeat).Error; err != nil {
+		return repository.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot save heartbeat with ID [%s]", heartbeat.ID))
 	}
 
 	return nil

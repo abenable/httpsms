@@ -12,7 +12,7 @@ import (
 	"github.com/nyaruka/phonenumbers"
 
 	"github.com/NdoleStudio/httpsms/pkg/repositories"
-	"github.com/palantir/stacktrace"
+	"github.com/NdoleStudio/stacktrace"
 
 	"github.com/NdoleStudio/httpsms/pkg/entities"
 	"github.com/NdoleStudio/httpsms/pkg/telemetry"
@@ -48,11 +48,23 @@ func (service *PhoneService) DeleteAllForUser(ctx context.Context, userID entiti
 	defer span.End()
 
 	if err := service.repository.DeleteAllForUser(ctx, userID); err != nil {
-		msg := fmt.Sprintf("could not delete all [entities.Phone] for user with ID [%s]", userID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not delete all [entities.Phone] for user with ID [%s]", userID))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("deleted all [entities.Phone] for user with ID [%s]", userID))
+	return nil
+}
+
+// NullifyScheduleID sets MessageSendScheduleID to NULL for all phones referencing the given schedule.
+func (service *PhoneService) NullifyScheduleID(ctx context.Context, userID entities.UserID, scheduleID uuid.UUID) error {
+	ctx, span := service.tracer.Start(ctx)
+	defer span.End()
+
+	if err := service.repository.NullifyScheduleID(ctx, userID, scheduleID); err != nil {
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot nullify schedule ID [%s] for user [%s]", scheduleID, userID))
+	}
+
+	service.tracer.CtxLogger(service.logger, span).Info(fmt.Sprintf("nullified schedule ID [%s] on phones for user [%s]", scheduleID, userID))
 	return nil
 }
 
@@ -65,8 +77,7 @@ func (service *PhoneService) Index(ctx context.Context, authUser entities.AuthCo
 
 	phones, err := service.repository.Index(ctx, authUser.ID, params)
 	if err != nil {
-		msg := fmt.Sprintf("could not fetch phones with parms [%+#v]", params)
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "could not fetch phones with parms [%+#v]", params))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("fetched [%d] phones with prams [%+#v]", len(*phones), params))
@@ -83,16 +94,19 @@ func (service *PhoneService) Load(ctx context.Context, userID entities.UserID, o
 
 // PhoneUpsertParams are parameters for creating a new entities.Phone
 type PhoneUpsertParams struct {
-	PhoneNumber               *phonenumbers.PhoneNumber
-	FcmToken                  *string
-	MessagesPerMinute         *uint
-	MaxSendAttempts           *uint
-	WebhookURL                *string
-	MessageExpirationDuration *time.Duration
-	MissedCallAutoReply       *string
-	SIM                       entities.SIM
-	Source                    string
-	UserID                    entities.UserID
+	PhoneNumber                      *phonenumbers.PhoneNumber
+	FcmToken                         *string
+	MessagesPerMinute                *uint
+	MaxSendAttempts                  *uint
+	WebhookURL                       *string
+	MessageExpirationDuration        *time.Duration
+	MissedCallAutoReply              *string
+	UnarchiveThread                  *bool
+	ArchiveNewOutgoingMessageThreads *bool
+	SIM                              entities.SIM
+	MessageSendScheduleID            *uuid.UUID
+	Source                           string
+	UserID                           entities.UserID
 }
 
 // Upsert a new entities.Phone
@@ -105,33 +119,33 @@ func (service *PhoneService) Upsert(ctx context.Context, params *PhoneUpsertPara
 	phone, err := service.repository.Load(ctx, params.UserID, phonenumbers.Format(params.PhoneNumber, phonenumbers.E164))
 	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
 		return service.createPhone(ctx, &PhoneFCMTokenParams{
-			Source:        params.Source,
-			PhoneNumber:   params.PhoneNumber,
-			PhoneAPIKeyID: nil,
-			UserID:        params.UserID,
-			FcmToken:      params.FcmToken,
-			SIM:           params.SIM,
-		})
+			Source:                params.Source,
+			PhoneNumber:           params.PhoneNumber,
+			PhoneAPIKeyID:         nil,
+			UserID:                params.UserID,
+			FcmToken:              params.FcmToken,
+			SIM:                   params.SIM,
+			MessageSendScheduleID: params.MessageSendScheduleID,
+		}, params.ArchiveNewOutgoingMessageThreads != nil && *params.ArchiveNewOutgoingMessageThreads)
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot upsert phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber)
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot upsert phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber))
 	}
 
 	if err = service.repository.Save(ctx, service.update(phone, params)); err != nil {
-		msg := fmt.Sprintf("cannot update phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber)
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot update phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("phone updated with id [%s] in the phone repository for user [%s]", phone.ID, phone.UserID))
 	return phone, service.dispatchPhoneUpdatedEvent(ctx, phone, &PhoneFCMTokenParams{
-		Source:        params.Source,
-		PhoneNumber:   params.PhoneNumber,
-		PhoneAPIKeyID: nil,
-		UserID:        params.UserID,
-		FcmToken:      params.FcmToken,
-		SIM:           params.SIM,
+		Source:                params.Source,
+		PhoneNumber:           params.PhoneNumber,
+		PhoneAPIKeyID:         nil,
+		UserID:                params.UserID,
+		FcmToken:              params.FcmToken,
+		SIM:                   params.SIM,
+		MessageSendScheduleID: params.MessageSendScheduleID,
 	})
 }
 
@@ -148,13 +162,11 @@ func (service *PhoneService) dispatchPhoneUpdatedEvent(ctx context.Context, phon
 		SIM:           phone.SIM,
 	})
 	if err != nil {
-		msg := fmt.Sprintf("cannot create event when phone [%s] is updated for user [%s]", phone.ID, phone.UserID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot create event when phone [%s] is updated for user [%s]", phone.ID, phone.UserID))
 	}
 
 	if err = service.dispatcher.Dispatch(ctx, event); err != nil {
-		msg := fmt.Sprintf("cannot dispatch event [%s] for phone with id [%s]", event.Type(), phone.ID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot dispatch event [%s] for phone with id [%s]", event.Type(), phone.ID))
 	}
 	return nil
 }
@@ -168,13 +180,11 @@ func (service *PhoneService) Delete(ctx context.Context, source string, userID e
 
 	phone, err := service.repository.LoadByID(ctx, userID, phoneID)
 	if err != nil {
-		msg := fmt.Sprintf("cannot load phone with userID [%s] and phoneID [%s]", userID, phoneID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot load phone with userID [%s] and phoneID [%s]", userID, phoneID))
 	}
 
 	if err = service.repository.Delete(ctx, userID, phoneID); err != nil {
-		msg := fmt.Sprintf("cannot delete phone with id [%s] and user id [%s]", phoneID, userID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot delete phone with id [%s] and user id [%s]", phoneID, userID))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("deleted phone with id [%s] and user id [%s]", phoneID, userID))
@@ -187,13 +197,11 @@ func (service *PhoneService) Delete(ctx context.Context, source string, userID e
 		SIM:       phone.SIM,
 	})
 	if err != nil {
-		msg := "cannot create event when phone is deleted"
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot create event when phone is deleted"))
 	}
 
 	if err = service.dispatcher.Dispatch(ctx, event); err != nil {
-		msg := fmt.Sprintf("cannot dispatch event [%s] for phone with id [%s]", event.Type(), phone.ID)
-		return service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot dispatch event [%s] for phone with id [%s]", event.Type(), phone.ID))
 	}
 
 	return nil
@@ -201,12 +209,13 @@ func (service *PhoneService) Delete(ctx context.Context, source string, userID e
 
 // PhoneFCMTokenParams are parameters for upserting an entities.Phone
 type PhoneFCMTokenParams struct {
-	Source        string
-	PhoneNumber   *phonenumbers.PhoneNumber
-	PhoneAPIKeyID *uuid.UUID
-	UserID        entities.UserID
-	FcmToken      *string
-	SIM           entities.SIM
+	Source                string
+	PhoneNumber           *phonenumbers.PhoneNumber
+	PhoneAPIKeyID         *uuid.UUID
+	UserID                entities.UserID
+	FcmToken              *string
+	SIM                   entities.SIM
+	MessageSendScheduleID *uuid.UUID
 }
 
 // UpsertFCMToken the FCM token for an entities.Phone
@@ -216,27 +225,25 @@ func (service *PhoneService) UpsertFCMToken(ctx context.Context, params *PhoneFC
 
 	phone, err := service.repository.Load(ctx, params.UserID, phonenumbers.Format(params.PhoneNumber, phonenumbers.E164))
 	if stacktrace.GetCode(err) == repositories.ErrCodeNotFound {
-		return service.createPhone(ctx, params)
+		return service.createPhone(ctx, params, false)
 	}
 
 	if err != nil {
-		msg := fmt.Sprintf("cannot upsert FCM token for user with id [%s] and number [%s]", params.UserID, params.PhoneNumber)
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot upsert FCM token for user with id [%s] and number [%s]", params.UserID, params.PhoneNumber))
 	}
 
 	phone.FcmToken = params.FcmToken
 	phone.SIM = params.SIM
 
 	if err = service.repository.Save(ctx, phone); err != nil {
-		msg := fmt.Sprintf("cannot update phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber)
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot update phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("phone updated with id [%s] in the phone repository for user [%s]", phone.ID, phone.UserID))
 	return phone, service.dispatchPhoneUpdatedEvent(ctx, phone, params)
 }
 
-func (service *PhoneService) createPhone(ctx context.Context, params *PhoneFCMTokenParams) (*entities.Phone, error) {
+func (service *PhoneService) createPhone(ctx context.Context, params *PhoneFCMTokenParams, archiveNewOutgoingMessageThreads bool) (*entities.Phone, error) {
 	ctx, span, ctxLogger := service.tracer.StartWithLogger(ctx, service.logger)
 	defer span.End()
 
@@ -246,19 +253,20 @@ func (service *PhoneService) createPhone(ctx context.Context, params *PhoneFCMTo
 		FcmToken: params.FcmToken,
 		// Android has a limit of 30 SMS messages per minute without user permission, to be safe let's use 10 messages per minute
 		// https://android.googlesource.com/platform/frameworks/opt/telephony/+/master/src/java/com/android/internal/telephony/SmsUsageMonitor.java#80
-		MessagesPerMinute:        10,
-		MessageExpirationSeconds: 10 * 60, // 10 minutes
-		MaxSendAttempts:          2,
-		SIM:                      params.SIM,
-		MissedCallAutoReply:      nil,
-		PhoneNumber:              phonenumbers.Format(params.PhoneNumber, phonenumbers.E164),
-		CreatedAt:                time.Now().UTC(),
-		UpdatedAt:                time.Now().UTC(),
+		MessagesPerMinute:                10,
+		MessageExpirationSeconds:         10 * 60, // 10 minutes
+		MaxSendAttempts:                  2,
+		SIM:                              params.SIM,
+		MissedCallAutoReply:              nil,
+		MessageSendScheduleID:            params.MessageSendScheduleID,
+		ArchiveNewOutgoingMessageThreads: archiveNewOutgoingMessageThreads,
+		PhoneNumber:                      phonenumbers.Format(params.PhoneNumber, phonenumbers.E164),
+		CreatedAt:                        time.Now().UTC(),
+		UpdatedAt:                        time.Now().UTC(),
 	}
 
 	if err := service.repository.Save(ctx, phone); err != nil {
-		msg := fmt.Sprintf("cannot create phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber)
-		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagate(err, msg))
+		return nil, service.tracer.WrapErrorSpan(span, stacktrace.Propagatef(err, "cannot create phone with id [%s] and number [%s]", phone.ID, phone.PhoneNumber))
 	}
 
 	ctxLogger.Info(fmt.Sprintf("phone updated with id [%s] in the phone repository for user [%s]", phone.ID, phone.UserID))
@@ -293,7 +301,16 @@ func (service *PhoneService) update(phone *entities.Phone, params *PhoneUpsertPa
 		phone.MissedCallAutoReply = params.MissedCallAutoReply
 	}
 
+	if params.UnarchiveThread != nil {
+		phone.UnarchiveThread = *params.UnarchiveThread
+	}
+
+	if params.ArchiveNewOutgoingMessageThreads != nil {
+		phone.ArchiveNewOutgoingMessageThreads = *params.ArchiveNewOutgoingMessageThreads
+	}
+
 	phone.SIM = params.SIM
+	phone.MessageSendScheduleID = params.MessageSendScheduleID
 
 	return phone
 }
